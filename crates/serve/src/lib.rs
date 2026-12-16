@@ -1423,7 +1423,7 @@ impl Engine {
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && model::suffix::suffix_enabled() {
+                            if greedy && model::flint_gpu::FlintGpu::suffix_enabled(gpu) {
                                 fl.set_prediction_tokens(prediction_tokens);
                                 if !shadow_views.is_empty() {
                                     fl.set_shadow_views(shadow_views.to_vec());

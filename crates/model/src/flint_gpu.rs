@@ -22,7 +22,7 @@ use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 struct FlStep(usize, Vec<u8>, u32, u32, bool);
 
-use crate::suffix::{suffix_enabled, SuffixDrafter};
+use crate::suffix::SuffixDrafter;
 
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.push(p);
@@ -475,6 +475,14 @@ pub struct FlintGpu {
 }
 
 impl FlintGpu {
+    pub fn suffix_enabled(gpu: &Gpu) -> bool {
+        // Xe's FP16 prefill verifier diverges from Q8-activation scalar decode.
+        if cfg!(target_os = "linux") && gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
+            return std::env::var("LUNATIC_SUFFIX").as_deref() == Ok("1");
+        }
+        crate::suffix::suffix_enabled()
+    }
+
     pub fn new(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
         Self::new_with_dense(g, cfg, sc, gpu, ctx, None)
     }
@@ -1351,7 +1359,7 @@ impl FlintGpu {
         let mut dec_gpu_secs = 0.0f64;
         let mut emitted = 0usize;
         self.last_spec = FlintSpecStats::default();
-        let use_pld = greedy && self.prefill.is_some() && suffix_enabled();
+        let use_pld = greedy && self.prefill.is_some() && Self::suffix_enabled(gpu);
         let pred_tokens = self.prediction_tokens.take();
         let shadow_views = std::mem::take(&mut self.shadow_views);
         if use_pld {
