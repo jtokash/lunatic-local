@@ -375,7 +375,18 @@ impl DenseW {
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
-                let p = if m == 1 {
+                // Intel Vulkan HC up: each Q6_K row needs only eight lanes. Metal uses a separate shader.
+                let single_block = cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8
+                    && self.k == 256 && self.canon == Canonical::Q6K;
+                let p = if single_block {
+                    gpu.new_pipe(
+                        kernels::KQ_SPV,
+                        &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
+                        8,
+                        256,
+                        &[(0, 7), (1, 192), (2, 18), (3, m), (4, 1), (5, 1)],
+                    )?
+                } else if m == 1 {
                     let (fmt, cb, pb) = match self.canon {
                         Canonical::Q2K => (2, 64, 20),
                         Canonical::Q3K => (3, 96, 14),
@@ -394,7 +405,8 @@ impl DenseW {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
-                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
+                let gx = self.rows.div_ceil(if single_block { 32 } else { 8 });
+                Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Bf16 | Canonical::F16 if x_f32 != qctx.i_dummy => {
                 let d = &keep[qctx.i_dummy];

@@ -392,9 +392,12 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
     }
 
     // ---- 7. K-quants (Q4_K, Q5_K, Q6_K) gemv_kq M=1 vs M=4 (k=2048, rows=64) vs CPU gemv_ref ----
-    for canon in [quant::Canonical::Q4K, quant::Canonical::Q5K, quant::Canonical::Q6K] {
-        use quant::{segments, Canonical, STREAM_CODES};
-        let (rows, k, m) = (64usize, 2048usize, 4usize);
+    use quant::{segments, Canonical, STREAM_CODES};
+    let mut cases = vec![(Canonical::Q4K, 64usize, 2048usize, 4usize), (Canonical::Q5K, 64, 2048, 4), (Canonical::Q6K, 64, 2048, 4)];
+    if cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8 {
+        cases.extend([1, 2, 4, 8].map(|m| (Canonical::Q6K, 8192, 256, m)));
+    }
+    for (canon, rows, k, m) in cases {
         let nb = k / 256;
         let bb = canon.block_bytes() as usize;
         let mut raw = vec![0u8; rows * nb * bb];
@@ -451,6 +454,17 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         gpu.run_items(&[vk::Item::Dispatch(&p4, bytemuck::bytes_of(&pc), (rows / 8) as u32)], 1).unwrap();
         let y1 = read_f32(&gpu, &bo1, rows);
         let y4 = read_f32(&gpu, &bo4, m * rows);
+        if k == 256 {
+            let packed = gpu.new_pipe(kernels::KQ_SPV, &[&bc, &bp, &bq, &bs, &bo4], 8, 256,
+                &[(0, fmt), (1, cb), (2, pb), (3, m as u32), (4, 1), (5, 1)]).unwrap();
+            zero_buf(&gpu, &bo4);
+            gpu.run_items(&[vk::Item::Dispatch(&packed, bytemuck::bytes_of(&pc), (rows / 32) as u32)], 1).unwrap();
+            let got = read_f32(&gpu, &bo4, m * rows);
+            if let Some(i) = got.iter().zip(&y4).position(|(a, b)| a != b) {
+                panic!("packed Q6K HC up M={m} at {i}: {} != {}, max diff {}", got[i], y4[i], max_diff(&got, &y4));
+            }
+            continue;
+        }
         let ref0 = quant::gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[0]);
         eprintln!("{:?} k=2048: d(y1, ref0)={:.6}, d(y4[0], ref0)={:.6}, d(y1, y4[0])={:.6} (y1[0]={:.3}, y4[0]={:.3})",
             canon, max_diff(&y1, &ref0), max_diff(&y4[..rows], &ref0), max_diff(&y1, &y4[..rows]), y1[0], y4[0]);
