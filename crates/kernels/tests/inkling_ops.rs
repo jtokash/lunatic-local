@@ -100,6 +100,49 @@ fn try_vk_gpu() -> Option<Gpu> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn iq_contiguous_verify_matches_two_decode_steps() {
+    let Some(gpu) = try_vk_gpu() else { return };
+    if gpu.coopmat.f16_m != 8 { return; }
+    let tables = buf_u32(&gpu, &kernels::tables_u32());
+    for (canon, k) in [
+        (Canonical::Iq4Xs, 5120usize), (Canonical::Iq4Xs, 6144), (Canonical::Iq4Xs, 17408),
+        (Canonical::Iq3S, 5120), (Canonical::Iq3Xxs, 17408),
+    ] {
+        let rows = 19usize;
+        let bytes = canon.block_bytes() as usize;
+        let mut raw = det_bytes(rows * (k / 256) * bytes, 23);
+        for block in raw.chunks_exact_mut(bytes) {
+            block[..2].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+        }
+        let (codes, params) = split_streams(canon, &raw);
+        let bc = buf_u32(&gpu, bytemuck::cast_slice(&codes));
+        let bp = buf_u32(&gpu, bytemuck::cast_slice(&params));
+        let x: Vec<_> = (0..2 * k).map(|i| (i as f32 * 0.017).sin()).collect();
+        let (q, s) = pack_q8(&x);
+        let pc = kernels::PcL4t { n_rows: rows as u32, n_blocks: (k / 256) as u32 };
+        let run = |start: usize, count: usize| {
+            let end = start + count;
+            let bq = buf_u32(&gpu, bytemuck::cast_slice(&q[start * k / 4..end * k / 4]));
+            let bs = buf_f32(&gpu, &s[start * k / 32..end * k / 32]);
+            let out = buf_f32(&gpu, &vec![0.0; rows * count]);
+            let pipe = if canon == Canonical::Iq4Xs {
+                let spec: &[(u32, u32)] = if count == 2 { &[(0, 2), (1, 1)] } else { &[] };
+                gpu.new_pipe(kernels::L4T_SPV, &[&bc, &bp, &bq, &bs, &out], 8, 256, spec)
+            } else {
+                let (fmt, cb, pb) = if canon == Canonical::Iq3S { (19, 64, 46) } else { (18, 96, 2) };
+                let spec = [(0, fmt), (1, cb), (2, pb), (3, 2), (4, 1)];
+                let spec = if count == 2 { &spec[..] } else { &spec[..3] };
+                gpu.new_pipe(kernels::IQ3_SPV, &[&bc, &bp, &bq, &bs, &out, &tables], 8, 256, spec)
+            }.unwrap();
+            gpu.run(&pipe, bytemuck::bytes_of(&pc), pc.n_rows.div_ceil(8), 1).unwrap();
+            read_f32(&gpu, &out, rows * count)
+        };
+        assert_eq!(run(0, 2), [run(0, 1), run(1, 1)].concat(), "{canon:?} K={k}");
+    }
+}
+
+#[test]
 fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
     let Some(gpu) = try_vk_gpu() else { return };
 

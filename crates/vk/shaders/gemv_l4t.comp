@@ -22,6 +22,7 @@ layout(local_size_x = 256) in;
 // tokens per sweep (verify): spec-const so the per-m accumulators unroll
 // into registers. M = 1 is the plain GEMV layout.
 layout(constant_id = 0) const uint M = 1;
+layout(constant_id = 1) const bool CONTIG = false;
 
 layout(binding = 0) readonly buffer Q { uint qs[]; } qsb;
 layout(binding = 1) readonly buffer W { uint sc[]; } scb;
@@ -132,7 +133,8 @@ void main() {
     }
     if (lane == 0u) {
         for (uint m2 = 0u; m2 < M; ++m2) {
-            if (m2 == 0u)      { o0.outv[row] = acc[m2]; }
+            if (CONTIG)        { o0.outv[m2 * pc.n_rows + row] = acc[m2]; }
+            else if (m2 == 0u) { o0.outv[row] = acc[m2]; }
             else if (m2 == 1u) { o1.outv[row] = acc[m2]; }
             else if (m2 == 2u) { o2.outv[row] = acc[m2]; }
             else if (m2 == 3u) { o3.outv[row] = acc[m2]; }

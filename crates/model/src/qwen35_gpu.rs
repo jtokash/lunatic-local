@@ -313,6 +313,8 @@ impl DenseW {
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         let i_dummy = aux.i_dummy;
         let i_tab = aux.i_tab;
+        // Reuse the dense decode weight stream for both verification tokens on Xe.
+        let xe_pair = m == 2 && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
         match self.canon {
             Canonical::Q8 => {
                 let one_row = self.rows <= 512 && self.k >= 2048;
@@ -342,25 +344,28 @@ impl DenseW {
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
-            Canonical::Iq4Xs if m == 1 && self.k % 256 == 0 => {
+            // L4T consumes four 256-weight blocks per iteration.
+            Canonical::Iq4Xs if (m == 1 && self.k % 256 == 0) || (xe_pair && self.k % 1024 == 0) => {
+                let spec: &[(u32, u32)] = if m == 2 { &[(0, 2), (1, 1)] } else { &[] };
                 let p = gpu.new_pipe(
                     kernels::L4T_SPV,
                     &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
                     8,
                     256,
-                    &[],
+                    spec,
                 )?;
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
-            Canonical::Iq3Xxs | Canonical::Iq3S if m == 1 && self.k % 256 == 0 => {
+            Canonical::Iq3Xxs | Canonical::Iq3S if (m == 1 || xe_pair) && self.k % 256 == 0 => {
                 let (fmt, cb, pb) = if self.canon == Canonical::Iq3Xxs { (18, 96, 2) } else { (19, 64, 46) };
+                let spec = [(0, fmt), (1, cb), (2, pb), (3, m), (4, 1)];
                 let p = gpu.new_pipe(
                     kernels::IQ3_SPV,
                     &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out], &keep[i_tab]],
                     8,
                     256,
-                    &[(0, fmt), (1, cb), (2, pb)],
+                    if xe_pair { &spec } else { &spec[..3] },
                 )?;
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
