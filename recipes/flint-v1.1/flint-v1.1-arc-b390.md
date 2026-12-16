@@ -107,3 +107,5 @@ The +7.9% gain over serial drafting is specific to this long, repetitive prompt.
 | Chat code, 256 | 55.70 | 59.60 | 60.14 |
 
 Chat here wraps the same text with `<|user|>` and `<|assistant|>` as in `Engine::render_chat_flint`. Both framing and output length changed, so don't attribute the acceptance difference to framing alone. These are greedy `perf_flint` measurements, not HTTP or sampled generation.
+
+A separate wraparound check used `--ctx 4096 --iters 128`, the first 8,500 Unicode characters of `README.md` at `7379513`, then a newline and `Summarize the document in six bullet points for an engineer.` inside the same chat framing (2,896 input tokens). One run each: serial drafting **43.28** vs split **48.77 tok/s**, draft + commit 21.80 vs 14.74 ms/round. Both used 47 rounds, accepted 80/324 proposals and matched every scalar output and continuation logit. Native remained faster at 51.76–51.86 tok/s. Also tested `LUNATIC_DFLASH2_VOCAB=150144` on both raw prompts: code acceptance stayed at 57/487 and throughput fell to 45.62 tok/s; prose reached 55.83. Neither justifies changing the shortlist or server defaults.
