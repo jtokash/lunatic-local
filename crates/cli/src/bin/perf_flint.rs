@@ -261,6 +261,7 @@ fn main() -> Result<()> {
         }
     };
 
+    anyhow::ensure!(!has("--verify-pair") || has("--dflash"), "--verify-pair requires --dflash");
     if has("--dflash") {
         anyhow::ensure!(flag_s("--dflash").is_some_and(|s| !s.starts_with("--")), "--dflash requires a draft GGUF path");
         anyhow::ensure!(!use_cuda && cfg!(target_os = "linux") && batch_b <= 1 && tp_size == 1,
@@ -312,9 +313,11 @@ fn main() -> Result<()> {
         let cfg = model::flint::FlintConfig::from_gguf(&g)?;
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
         let gpu = vk::Gpu::new()?;
-        let mut fl = model::flint_gpu::FlintGpu::new_with_dense(
-            &g, &cfg, &sc, &gpu, ctx, dense.as_deref(),
-        )?;
+        let mut fl = if has("--verify-pair") {
+            model::flint_gpu::FlintGpu::new_pair_probe(&g, &cfg, &sc, &gpu, ctx)?
+        } else {
+            model::flint_gpu::FlintGpu::new_with_dense(&g, &cfg, &sc, &gpu, ctx, dense.as_deref())?
+        };
         if let Some(path) = flag_s("--dflash") {
             let ids = tok.encode(&prompt_text)?;
             return fl.benchmark_dflash(&gpu, &g, &sc, Path::new(&path), &ids, iters);

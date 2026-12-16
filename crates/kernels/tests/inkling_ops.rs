@@ -142,6 +142,33 @@ fn iq_contiguous_verify_matches_two_decode_steps() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn flint_dense_pair_matches_scalar() {
+    let Some(gpu) = try_vk_gpu() else { return };
+    if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }
+    let rows = 32;
+    let zero = buf_u32(&gpu, &[0]);
+    let ws = buf_f32(&gpu, &[0.00371]);
+    for k in [1024usize, 2048, 4096, 6144] {
+        let codes = buf_u32(&gpu, bytemuck::cast_slice(&det_bytes(rows * k / 2, 17)));
+        let params = buf_u32(&gpu, &vec![0x37313234; rows * k / 64]);
+        let acts = det_bytes(k * 2, 51);
+        let scales: Vec<_> = (0..k / 16).map(|i| 0.0013 * (i + 1) as f32).collect();
+        let run = |start: usize, m: usize| {
+            let a = buf_u32(&gpu, bytemuck::cast_slice(&acts[start*k..(start+m)*k]));
+            let s = buf_f32(&gpu, &scales[start*k/32..(start+m)*k/32]);
+            let out = buf_f32(&gpu, &vec![f32::NAN; rows * m]);
+            let pipe = gpu.new_pipe_sg(GEMV_NVFP4_ID_SPV, &[&codes,&params,&a,&s,&zero,&ws,&ws,&out],
+                20, 256, &[(0, 1), (1, (k <= 2048) as u32), (2, 0), (3, (m == 2) as u32)], 32).unwrap();
+            let pc = PcNvfp4Id { n_rows: rows as u32, n_blocks64: (k/64) as u32, act_stride_u32: 0, sa_stride: 0, apply_rw: 0 };
+            gpu.run_items(&[Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), 4, 1, true)], 1).unwrap();
+            read_f32(&gpu, &out, rows*m)
+        };
+        assert_eq!(run(0, 2), [run(0, 1), run(1, 1)].concat(), "K={k}");
+    }
+}
+
 #[test]
 fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
     let Some(gpu) = try_vk_gpu() else { return };

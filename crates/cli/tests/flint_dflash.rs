@@ -14,7 +14,17 @@ fn missing_flint_draft_is_not_silently_ignored() {
 #[test]
 #[ignore = "requires the Flint v1.1 NVFP4 and DFlash2 Q8_0 GGUFs and 22 GiB Vulkan heap"]
 fn flint_draft_matches_scalar_across_partial_blocks() {
+    check_draft(&[], "scalar verification: exact=34/34");
+    // These graphs share a 23 GiB heap. Never run both model loads in parallel.
+    if cfg!(target_os = "linux") && vk::Gpu::new().is_ok_and(|g| g.coopmat.supported && g.coopmat.f16_m == 8) {
+        let log = check_draft(&["--verify-pair"], "Q8 pair: exact=34/34");
+        assert!(log.contains("continuation=exact"), "{log}");
+    }
+}
+
+fn check_draft(flags: &[&str], expected: &str) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_perf_flint"))
+        .args(flags)
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .args([
             "--dflash", "models/Flint-DFlash2/Flint-DFlash2-Q8_0.gguf",
@@ -25,5 +35,6 @@ fn flint_draft_matches_scalar_across_partial_blocks() {
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let log = String::from_utf8(output.stdout).unwrap();
-    assert!(log.contains("exact=34/34") && !log.contains("accepted=0/"), "{log}");
+    assert!(log.contains(expected) && !log.contains("accepted=0/"), "{log}");
+    log
 }

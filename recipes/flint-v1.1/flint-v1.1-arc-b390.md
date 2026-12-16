@@ -51,3 +51,16 @@ Each run builds a scalar reference, then checks every next token with the tapped
 | Code | 47.44 | 37.13 | 57/487 | 1.81 | 10.93 | 100/120 | 94.57 |
 
 Scalar verification matched 128/128 on both prompts but still pays for every target step. The separate FP16 diagnostic feeds the correct scalar inputs in complete blocks of eight and counts matching predictions, not matching prefixes. It does not emit its results. At these acceptance rates, verification would need to take **less than 47 ms (prose) or 27 ms (code)** per round after draft and commit costs to beat scalar, even ignoring other overhead. The current FP16 path misses both the speed and parity requirements. Neither it nor neural drafting is enabled by default.
+
+## Xe Q8 pair verifier (opt-in benchmark)
+
+Add `--verify-pair` to the `--dflash` command above. This checks up to two consecutive inputs per dispatch using the scalar target's Q8 activations, NVFP4 dot products and split-K attention. It shares dense weights but routes six experts independently for each token. Only consumed inputs enter the draft ring. After rejection the next causal step overwrites the unused KV row. An odd tail uses scalar decode. The benchmark checks each token against a fresh scalar run, then compares all 150,144 logits for one additional step outside the timer.
+
+Three fresh processes per prompt, 128 tokens each, median (range). Compare within these runs, not against earlier measurements with a different scalar rate.
+
+| Prompt | Scalar tok/s | Pair + DFlash2 tok/s | GPU ms/pair | Pairs / rounds | Draft + commit ms/round |
+|---|---:|---:|---:|---:|---:|
+| Prose | 55.31 (55.02–55.81) | 54.84 (54.83–55.03) | 23.23 | 79 / 45 | 10.59 |
+| Code | 55.91 (55.64–56.00) | 47.00 (46.52–47.55) | 23.19 | 88 / 70 | 9.22 |
+
+All 768 token IDs and each continuation matched. A separate 4096-context run with `" example"` repeated 2550 times followed by `" Write a Python merge sort function."` matched 65/65 tokens and continuation logits across the sliding-window ring wrap. README PPL512 remained 51.3173. Staging taps for a single commit per round instead of one per pair did not reliably beat scalar on either workload, so that variant was dropped. The server stays on scalar decoding. GPU pair time is not delivered-token throughput: a rejected proposal can consume a full pair while advancing only one token.

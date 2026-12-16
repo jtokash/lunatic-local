@@ -451,6 +451,7 @@ pub struct FlintGpu {
     pub last_prefix_hit: usize,
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
+    pair_pipes: std::collections::HashMap<usize, Pipe>,
     steps_m1: Vec<FlStep>,
     layer_starts: Vec<usize>,
     cmd_m1: RecordedCmd,
@@ -494,6 +495,18 @@ impl FlintGpu {
         g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32,
         dense_path: Option<&std::path::Path>,
     ) -> Result<Self> {
+        Self::build(g, cfg, sc, gpu, ctx, dense_path, false)
+    }
+
+    pub fn new_pair_probe(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        anyhow::ensure!(cfg!(target_os = "linux") && gpu.coopmat.supported && gpu.coopmat.f16_m == 8
+            && cfg.n_expert_used == 6 && cfg.n_embd == 2048 && cfg.n_layer == 49
+            && std::env::var_os("FLINT_DENSE_OVERRIDE").is_none(), "pair verification requires Flint v1.1 on Xe");
+        Self::build(g, cfg, sc, gpu, ctx, None, true)
+    }
+
+    fn build(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32,
+        dense_path: Option<&std::path::Path>, pair: bool) -> Result<Self> {
         let env_path = std::env::var_os("FLINT_DENSE_OVERRIDE").map(std::path::PathBuf::from);
         let overlay = if let Some(path) = dense_path.or(env_path.as_deref()) {
             let alt = Gguf::open(path).context("opening Flint dense override")?;
@@ -651,6 +664,11 @@ impl FlintGpu {
             prefix_slots.push(FlPrefixSlot { tokens: Vec::new(), i_swa_kv_copy });
         }
 
+        // A rejected second input must not evict a live sliding-window entry.
+        anyhow::ensure!(!pair || pf_n_cap >= 2, "insufficient SWA ring padding");
+        let width = if pair { 2 } else { 1 };
+        let alloc_f32 = |keep: &mut Vec<Buf>, gpu: &Gpu, n: usize| alloc_f32(keep, gpu, n * width);
+        let alloc_bytes = |keep: &mut Vec<Buf>, gpu: &Gpu, n: u64| alloc_bytes(keep, gpu, n * width as u64);
         // ---- Decode activation scratch (~4 MiB) ----
         let i_frame = alloc_f32(&mut keep, gpu, 4)?;
         let i_h = alloc_f32(&mut keep, gpu, e)?;
@@ -696,6 +714,22 @@ impl FlintGpu {
         // ---- Build static M=1 decode command buffer (~600 dispatches!) ----
         let d = &keep[i_dummy];
         let mut steps_m1: Vec<FlStep> = Vec::with_capacity(700);
+        anyhow::ensure!(!pair || max_sk <= 8, "Xe split-K reduction supports at most 8 splits");
+        let mut pair_pipes = std::collections::HashMap::new();
+        let mut dense = |w: &FlDenseW, pipes: &mut Vec<Pipe>, xf, q8, sa, out| -> Result<_> {
+            let step = w.pipe_decode(gpu, &keep, pipes, xf, q8, sa, out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+            if pair {
+                let pipe = match w.canon {
+                    Canonical::Nvfp4 => gpu.new_pipe_sg(GEMV_NVFP4_ID_SPV,
+                        &[&keep[w.ci], &keep[w.pi], &keep[q8], &keep[sa], &keep[i_zero_id], &keep[w.i_ws], &keep[i_one_f32], &keep[out]],
+                        20, 256, &[(0, 1), (1, (w.k <= 2048) as u32), (2, 0), (3, 1)], 32)?,
+                    Canonical::F16 if out == i_router => pipe_q4_op(gpu, Q4_OP_GEMV_BF16, 2, &keep[w.ci], &keep[xf], &keep[out], d, d, d)?,
+                    _ => bail!("pair verification requires NVFP4 projections and F16 routers"),
+                };
+                pair_pipes.insert(step.0, pipe);
+            }
+            Ok(step)
+        };
         // Layer 0 initial RMSNorm_Q (`pc.a1 = 1` populates `i_xn` alongside `i_xn_q8/sa` for F32/F16/BF16 QKV!)
         {
             let p = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RMSNORM_Q, kv_q8, &keep[i_h], &keep[layers[0].i_attn_norm], d, &keep[i_xn], &keep[i_xn_q8], &keep[i_xn_sa], d, d)?);
@@ -708,9 +742,9 @@ impl FlintGpu {
             // Q, K, V in parallel (post-MoE layers only populate `i_xn_q8/sa`, so pass `i_dummy` when prev layer was MoE)
             let prev_was_moe = il > 0 && matches!(layers[il - 1].ffn, FlFfnW::Moe { .. });
             let qkv_xf32 = if !prev_was_moe { i_xn } else { i_dummy };
-            let (pq, pushq, gqx, gqy) = lyr.w_q.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_q, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-            let (pk, pushk, gkx, gky) = lyr.w_k.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_k, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-            let (pv, pushv, gvx, gvy) = lyr.w_v.pipe_decode(gpu, &keep, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_v, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+            let (pq, pushq, gqx, gqy) = dense(&lyr.w_q, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_q)?;
+            let (pk, pushk, gkx, gky) = dense(&lyr.w_k, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_k)?;
+            let (pv, pushv, gvx, gvy) = dense(&lyr.w_v, &mut pipes, qkv_xf32, i_xn_q8, i_xn_sa, i_v)?;
             steps_m1.push(FlStep(pq, pushq, gqx, gqy, true));
             steps_m1.push(FlStep(pk, pushk, gkx, gky, false));
             steps_m1.push(FlStep(pv, pushv, gvx, gvy, false));
@@ -745,7 +779,7 @@ impl FlintGpu {
             steps_m1.push(FlStep(p_a0, bytemuck::bytes_of(&pc_a).to_vec(), sk, nkv as u32, true));
             steps_m1.push(FlStep(p_a1, bytemuck::bytes_of(&pc_a).to_vec(), nh as u32, 1, true));
 
-            let (po, pusho, gox, goy) = lyr.w_o.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_attn_q8, i_attn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+            let (po, pusho, gox, goy) = dense(&lyr.w_o, &mut pipes, i_dummy, i_attn_q8, i_attn_sa, i_attn_out)?;
             steps_m1.push(FlStep(po, pusho, gox, goy, true));
 
             // Fused residual add `h += attn_out` + FFN RMSNorm -> q8, sa (+ xn_f32 for MoE router!)
@@ -756,21 +790,21 @@ impl FlintGpu {
             let next_norm_buf = if il + 1 < n_layer { layers[il + 1].i_attn_norm } else { i_out_norm };
             match &lyr.ffn {
                 FlFfnW::Dense { w_gate, w_up, w_down } => {
-                    let (pg, pushg, ggx, ggy) = w_gate.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_gate, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-                    let (pu, pushu, gux, guy) = w_up.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_up, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (pg, pushg, ggx, ggy) = dense(w_gate, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_gate)?;
+                    let (pu, pushu, gux, guy) = dense(w_up, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_ffn_up)?;
                     steps_m1.push(FlStep(pg, pushg, ggx, ggy, true));
                     steps_m1.push(FlStep(pu, pushu, gux, guy, false));
                     let p_sw = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_SWIGLU_Q, kv_q8, &keep[i_ffn_gate], &keep[i_ffn_up], d, d, &keep[i_ffn_q8], &keep[i_ffn_sa], d, d)?);
                     steps_m1.push(FlStep(p_sw, q4_op_push(FL_OP_SWIGLU_Q, n_ff as u32, (n_ff / 32) as u32, 0, 0, 0, 0.0, 0.0), ((n_ff / 32) as u32).div_ceil(8), 1, true));
-                    let (pd, pushd, gdx, gdy) = w_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_ffn_q8, i_ffn_sa, i_attn_out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (pd, pushd, gdx, gdy) = dense(w_down, &mut pipes, i_dummy, i_ffn_q8, i_ffn_sa, i_attn_out)?;
                     steps_m1.push(FlStep(pd, pushd, gdx, gdy, true));
                     let p_r2 = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_RES_ADD_RMSNORM_Q, kv_q8, &keep[i_h], &keep[i_attn_out], &keep[next_norm_buf], &keep[i_xn], &keep[i_xn_q8], &keep[i_xn_sa], d, d)?);
                     steps_m1.push(FlStep(p_r2, q4_op_push(FL_OP_RES_ADD_RMSNORM_Q, e as u32, 1, 0, 0, 0, eps, 0.0), 1, 1, true));
                 }
                 FlFfnW::Moe { w_router, w_gate_exps, w_up_exps, w_down_exps, w_sh_gate, w_sh_up, w_sh_down } => {
-                    let (prt, pushrt, grtx, grty) = w_router.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_router, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-                    let (psg, pushsg, gsgx, gsgy) = w_sh_gate.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_gate, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-                    let (psu, pushsu, gsux, gsuy) = w_sh_up.pipe_decode(gpu, &keep, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_up, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    let (prt, pushrt, grtx, grty) = dense(w_router, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_router)?;
+                    let (psg, pushsg, gsgx, gsgy) = dense(w_sh_gate, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_gate)?;
+                    let (psu, pushsu, gsux, gsuy) = dense(w_sh_up, &mut pipes, i_xn, i_xn_q8, i_xn_sa, i_sh_up)?;
                     steps_m1.push(FlStep(prt, pushrt, grtx, grty, true));
                     steps_m1.push(FlStep(psg, pushsg, gsgx, gsgy, false));
                     steps_m1.push(FlStep(psu, pushsu, gsux, gsuy, false));
@@ -780,9 +814,12 @@ impl FlintGpu {
                     let p_shsw = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_SWIGLU_Q, kv_q8, &keep[i_sh_gate], &keep[i_sh_up], d, d, &keep[i_sh_q8], &keep[i_sh_sa], d, d)?);
                     steps_m1.push(FlStep(p_shsw, q4_op_push(FL_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, 0, 0, 0, 0.0, 0.0), ((n_ff_sh / 32) as u32).div_ceil(8), 1, false));
 
-                    let (peg, pusheg, gegx, gegy) = w_gate_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_gate, 0, k_exp as u32, i_tab)?;
-                    let (peu, pusheu, geux, geuy) = w_up_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_up, 0, k_exp as u32, i_tab)?;
-                    let (psd, pushsd, gsdx, gsdy) = w_sh_down.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_sh_q8, i_sh_sa, i_sh_down, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+                    anyhow::ensure!(!pair || [w_gate_exps, w_up_exps, w_down_exps].iter().all(|w| w.canon == Canonical::Nvfp4)
+                        && n_ff_exp == 512, "pair verification requires Flint NVFP4 experts");
+                    let gate_mode = if pair { 2 } else { 0 };
+                    let (peg, pusheg, gegx, gegy) = w_gate_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_gate, gate_mode, k_exp as u32, i_tab)?;
+                    let (peu, pusheu, geux, geuy) = w_up_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_up, gate_mode, k_exp as u32, i_tab)?;
+                    let (psd, pushsd, gsdx, gsdy) = dense(w_sh_down, &mut pipes, i_dummy, i_sh_q8, i_sh_sa, i_sh_down)?;
                     steps_m1.push(FlStep(peg, pusheg, gegx, gegy, true));
                     steps_m1.push(FlStep(peu, pusheu, geux, geuy, false));
                     steps_m1.push(FlStep(psd, pushsd, gsdx, gsdy, false));
@@ -800,7 +837,7 @@ impl FlintGpu {
         }
 
         // LM head (`output.weight`) + 2-stage argmax (note: final layer already computed `output_norm -> i_xn_q8, i_xn_sa`!)
-        let (plm, pushlm, glmx, glmy) = w_output.pipe_decode(gpu, &keep, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_logits, i_zero_id, i_one_f32, i_dummy, i_tab)?;
+        let (plm, pushlm, glmx, glmy) = dense(&w_output, &mut pipes, i_dummy, i_xn_q8, i_xn_sa, i_logits)?;
         let p_am1 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_SOFTCAP_ARGMAX, &keep[i_logits], &keep[i_am_vals], d, &keep[i_am_idxs], d, d)?);
         let p_am2 = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_ARGMAX_REDUCE, &keep[i_am_vals], d, d, &keep[i_am_idxs], &keep[i_argmax], d)?);
         let push_am1 = ink_op_push(OP_SOFTCAP_ARGMAX, vocab as u32, 0, vocab as u32, 0, 0, 0.0, 0.0);
@@ -852,6 +889,7 @@ impl FlintGpu {
             last_spec: FlintSpecStats::default(),
             pipes,
             keep,
+            pair_pipes,
             steps_m1,
             layer_starts,
             cmd_m1,
@@ -1227,17 +1265,22 @@ impl FlintGpu {
         let pushes: Vec<_> = (0..layers.len() as u32).map(|i| {
             q4_op_push(Q4_OP_PACK_TAP_F16, e, layers.len() as u32 * e, i * e, 0, 0, 0.0, 0.0)
         }).collect();
-        let tapped = {
+        let record = |width: u32| -> Result<RecordedCmd> {
             let mut items = Vec::new();
             for (idx, FlStep(pi, push, x, y, bar)) in self.steps_m1.iter().enumerate() {
                 // GGUF lists layer inputs (6 = residual after zero-based layer 5).
                 if let Some(i) = layers.iter().position(|&l| self.layer_starts[l] == idx) {
-                    items.push(Item::Dispatch2(&pack, &pushes[i], e.div_ceil(512), 1, true));
+                    items.push(Item::Dispatch2(&pack, &pushes[i], e.div_ceil(512), width, true));
                 }
-                items.push(Item::Dispatch2(&self.pipes[*pi], push, *x, *y, *bar));
+                // Dense projections share weights. All other steps index tokens along Y.
+                let paired = self.pair_pipes.get(pi).filter(|_| width == 2);
+                let gy = if paired.is_some() { *y } else { *y * width };
+                items.push(Item::Dispatch2(paired.unwrap_or(&self.pipes[*pi]), push, *x, gy, *bar));
             }
-            gpu.record_items(&items)?
+            Ok(gpu.record_items(&items)?)
         };
+        let tapped = record(1)?;
+        let pair = if self.pair_pipes.is_empty() { None } else { Some(record(2)?) };
         self.reset_state();
         let mut next = 0;
         for (pos, &tok) in prompt.iter().enumerate() {
@@ -1250,6 +1293,8 @@ impl FlintGpu {
             reference.push(next);
         }
         let scalar_s = start.elapsed().as_secs_f64();
+        let continuation_pos = (prompt.len() + n - 1) as u32;
+        let continuation = self.step_logits(gpu, next, continuation_pos)?.1;
         self.reset_state();
         draft.reset_state(gpu)?;
         draft.observe_tokens(gpu, sc, prompt)?;
@@ -1259,6 +1304,9 @@ impl FlintGpu {
         }
         anyhow::ensure!(next == reference[0], "tapped prompt diverged");
         let mut emb = vec![0.0; e as usize];
+        let mut pair_emb = vec![0.0; 2 * e as usize];
+        let mut pair_secs = 0.0;
+        let mut pairs = 0;
         let mut block = Vec::new();
         let mut emitted = 1;
         let mut stats = FlintSpecStats::default();
@@ -1273,23 +1321,56 @@ impl FlintGpu {
             stats.passes += 1;
             let width = block.len().min(n - emitted);
             stats.drafted += width.saturating_sub(1);
-            for i in 0..width {
-                let tok = next;
+            let mut i = 0;
+            while i < width {
                 let p = pos + i as u32;
-                next = self.step_cmd(gpu, tok, p, Some(&tapped))?.0;
-                anyhow::ensure!(next == reference[emitted], "scalar mismatch at token {emitted}");
-                emitted += 1;
+                let mut pred = [0u32; 2];
+                let count = if let Some(cmd) = pair.as_ref().filter(|_| i + 1 < width) {
+                    self.embed_token(next, &mut pair_emb[..e as usize]);
+                    self.embed_token(block[i + 1], &mut pair_emb[e as usize..]);
+                    gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&pair_emb))?;
+                    gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&[p, 0, 0, 2]))?;
+                    pair_secs += gpu.submit_recorded(cmd)?;
+                    pairs += 1;
+                    gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
+                    2
+                } else {
+                    pred[0] = self.step_cmd(gpu, next, p, Some(&tapped))?.0;
+                    1
+                };
+                // Rejecting the second input leaves one speculative KV row. The next
+                // causal step overwrites it before reading it; never publish its taps.
+                let mut used = 0;
+                let mut rejected = false;
+                for &token in &pred[..count] {
+                    anyhow::ensure!(token == reference[emitted], "verification mismatch at {emitted}: got {token}, expected {}", reference[emitted]);
+                    next = token;
+                    emitted += 1;
+                    used += 1;
+                    if i + used == width { break; }
+                    if token != block[i + used] { rejected = true; break; }
+                    stats.accepted += 1;
+                }
                 let begin = Instant::now();
-                draft.commit_staged_taps(gpu, 1, p)?;
-                draft.observe_tokens(gpu, sc, &[tok])?;
+                draft.commit_staged_taps(gpu, used, p)?;
+                draft.observe_tokens(gpu, sc, &block[i..i + used])?;
                 draft_s += begin.elapsed().as_secs_f64();
-                if i + 1 == width || next != block[i + 1] { break; }
-                stats.accepted += 1;
+                i += used;
+                if rejected { break; }
             }
         }
         let wall = start.elapsed().as_secs_f64();
-        println!("Flint DFlash2 scalar verification: exact={emitted}/{n} rounds={} accepted={}/{} scalar={:.2} t/s wall={:.2} t/s draft+commit={:.2} ms/round",
+        // Compare all next-step logits outside the timer to catch stale or rejected KV rows.
+        let resumed = self.step_logits(gpu, next, continuation_pos)?.1;
+        anyhow::ensure!(resumed == continuation, "continuation logits differ after verification");
+        let mode = if pair.is_some() { "Q8 pair" } else { "scalar verification" };
+        println!("Flint DFlash2 {mode}: exact={emitted}/{n} rounds={} accepted={}/{} scalar={:.2} t/s wall={:.2} t/s draft+commit={:.2} ms/round",
             stats.passes, stats.accepted, stats.drafted, (n-1) as f64 / scalar_s, (n-1) as f64 / wall, 1000.0 * draft_s / stats.passes as f64);
+        if pair.is_some() {
+            println!("Q8 pairs={pairs} continuation=exact GPU={:.2} ms/pair", pair_secs * 1000.0 / pairs.max(1) as f64);
+            self.reset_state();
+            return Ok(());
+        }
         // Isolate the existing batched verifier with perfect proposals. Never emit its predictions.
         if self.prefill.is_some() && n > 8 {
             self.reset_state();
