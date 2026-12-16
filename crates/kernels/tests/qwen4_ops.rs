@@ -49,6 +49,25 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn df2_block_visibility() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }
+    // Zero scores give equal weights. Only the last V row contains 8.0 (packed FP16).
+    let zero = upload_f32(&gpu, &[0.0; 128]);
+    let mut kv = [0.0; 8 * 128];
+    kv[15 * 64..].fill(f32::from_bits(0x48004800));
+    let noise = upload_f32(&gpu, &kv);
+    let output = gpu.alloc(256).unwrap();
+    let pipe = pipe_q4_op(&gpu, Q4_OP_DF2_ATTN_RING, 1, &zero, &zero, &zero, &noise, &output, &zero).unwrap();
+    for (full_block, expected) in [(0.0, 0), (1.0, 0x3c003c00)] {
+        let pc = q4_op_push(Q4_OP_DF2_ATTN_RING, 1, 1, 128, 2048, 8, full_block, 0.0);
+        gpu.run(&pipe, &pc, 1, 1).unwrap();
+        assert_eq!(read_u32(&gpu, &output, 64), vec![expected; 64]);
+    }
+}
+
 #[test]
 fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
     let gpu = match Gpu::new() {

@@ -261,6 +261,14 @@ fn main() -> Result<()> {
         }
     };
 
+    if has("--dflash") {
+        anyhow::ensure!(flag_s("--dflash").is_some_and(|s| !s.starts_with("--")), "--dflash requires a draft GGUF path");
+        anyhow::ensure!(!use_cuda && cfg!(target_os = "linux") && batch_b <= 1 && tp_size == 1,
+            "Flint DFlash2 probe requires single-slot Linux Vulkan");
+        anyhow::ensure!(prompt_len == 0 && !do_niah && !do_prefix_test && !do_prefill_parity && ppl_file.is_none()
+            && !has("--dense-override") && std::env::var_os("FLINT_DENSE_OVERRIDE").is_none()
+            && !has("--prediction-file") && !has("--profile-decode"), "--dflash is a standalone probe; use --prompt and --iters");
+    }
     if use_cuda {
         #[cfg(feature = "cuda")]
         {
@@ -307,6 +315,10 @@ fn main() -> Result<()> {
         let mut fl = model::flint_gpu::FlintGpu::new_with_dense(
             &g, &cfg, &sc, &gpu, ctx, dense.as_deref(),
         )?;
+        if let Some(path) = flag_s("--dflash") {
+            let ids = tok.encode(&prompt_text)?;
+            return fl.benchmark_dflash(&gpu, &g, &sc, Path::new(&path), &ids, iters);
+        }
         if has("--profile-decode") {
             let ids = tok.encode(&prompt_text)?;
             return fl.profile_decode(&gpu, *ids.first().context("empty prompt")?, 0);

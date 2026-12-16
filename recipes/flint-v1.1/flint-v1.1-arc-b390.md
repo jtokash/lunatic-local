@@ -31,4 +31,23 @@ Same-process comparison, reset between runs, raw prompts, 128 output tokens each
 
 ## Neural drafting
 
-`--n-draft` does not provide Flint MTP. [Flint-DFlash2 GGUF](https://huggingface.co/incoai/Flint-DFlash2-GGUF) is a separate neural drafter. Its [configuration](https://huggingface.co/incoai/Flint-DFlash2/raw/main/config.json) needs hidden states from layers 5, 15, 26, 36 and 46 and an eight-token block. Flint lacks that integration. Correct batched verification is a prerequisite for claiming a lossless speedup, even with perfect draft proposals.
+`--n-draft` does not provide Flint MTP. [Flint-DFlash2 GGUF](https://huggingface.co/incoai/Flint-DFlash2-GGUF) is a separate neural drafter. Its [configuration](https://huggingface.co/incoai/Flint-DFlash2/raw/main/config.json) needs hidden states from layers 5, 15, 26, 36 and 46 and an eight-token block. The GGUF records these as inputs to layers 6, 16, 27, 37 and 47. `perf_flint --dflash` captures those residuals and uses the shared DFlash2 engine with the NVFP4 output scale and noncausal noise block. This is a **diagnostic, not a server option**.
+
+Use `incoai/Flint-DFlash2-GGUF`'s `Flint-DFlash2-Q8_0.gguf` (SHA-256 `b44f532a185ad2cef67742b4f844a179c75e3e973b4cfd8025fdcb796d17259a`). Allow extra memory beyond target-only `info` for the drafter, KV rings and shortlist. The runs below used a 23.16 GiB GPU heap.
+
+```sh
+d=models/Flint-DFlash2/Flint-DFlash2-Q8_0.gguf
+for p in 'Write a detailed 300 word explanation of tides and the lunar cycle for a science class.' \
+         'Write Python code for a stable merge sort and include examples and unit tests.'; do
+  "$b" --model "$m" --ctx 2048 --dflash "$d" --prompt "$p" --iters 128
+done
+```
+
+Each run builds a scalar reference, then checks every next token with the tapped scalar graph. Only confirmed inputs enter the drafter's context. Rejection ends the round immediately. Rates exclude prompt processing; unlike the prefill benchmark above, both passes step through the raw prompt one token at a time. One paired run per prompt:
+
+| Prompt | Scalar tok/s | Scalar + draft tok/s | Accepted / proposed | Tokens/round | Draft + commit ms/round | FP16 matches | FP16 ms/block |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Prose | 47.49 | 38.97 | 82/315 | 2.82 | 12.38 | 116/120 | 95.82 |
+| Code | 47.44 | 37.13 | 57/487 | 1.81 | 10.93 | 100/120 | 94.57 |
+
+Scalar verification matched 128/128 on both prompts but still pays for every target step. The separate FP16 diagnostic feeds the correct scalar inputs in complete blocks of eight and counts matching predictions, not matching prefixes. It does not emit its results. At these acceptance rates, verification would need to take **less than 47 ms (prose) or 27 ms (code)** per round after draft and commit costs to beat scalar, even ignoring other overhead. The current FP16 path misses both the speed and parity requirements. Neither it nor neural drafting is enabled by default.

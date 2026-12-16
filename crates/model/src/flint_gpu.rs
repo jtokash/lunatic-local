@@ -452,6 +452,7 @@ pub struct FlintGpu {
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
     steps_m1: Vec<FlStep>,
+    layer_starts: Vec<usize>,
     cmd_m1: RecordedCmd,
     cmd_out_head: RecordedCmd,
     prefill: Option<FlPrefill>,
@@ -701,7 +702,9 @@ impl FlintGpu {
             steps_m1.push(FlStep(p, q4_op_push(FL_OP_RMSNORM_Q, e as u32, 1, 0, 0, 0, eps, 0.0), 1, 1, false));
         }
 
+        let mut layer_starts = Vec::with_capacity(n_layer);
         for (il, lyr) in layers.iter().enumerate() {
+            layer_starts.push(steps_m1.len());
             // Q, K, V in parallel (post-MoE layers only populate `i_xn_q8/sa`, so pass `i_dummy` when prev layer was MoE)
             let prev_was_moe = il > 0 && matches!(layers[il - 1].ffn, FlFfnW::Moe { .. });
             let qkv_xf32 = if !prev_was_moe { i_xn } else { i_dummy };
@@ -850,6 +853,7 @@ impl FlintGpu {
             pipes,
             keep,
             steps_m1,
+            layer_starts,
             cmd_m1,
             cmd_out_head,
             prefill,
@@ -1185,6 +1189,10 @@ impl FlintGpu {
     }
 
     pub fn step(&mut self, gpu: &Gpu, tok: u32, pos: u32) -> Result<(u32, f64)> {
+        self.step_cmd(gpu, tok, pos, None)
+    }
+
+    fn step_cmd(&mut self, gpu: &Gpu, tok: u32, pos: u32, tapped: Option<&RecordedCmd>) -> Result<(u32, f64)> {
         if pos >= self.ctx {
             bail!("pos {pos} exceeds ctx {}", self.ctx);
         }
@@ -1193,7 +1201,7 @@ impl FlintGpu {
         gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&emb))?;
         let frame = [pos, 0u32, 0u32, 1u32];
         gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
-        let secs = gpu.submit_recorded(&self.cmd_m1)?;
+        let secs = gpu.submit_recorded(tapped.unwrap_or(&self.cmd_m1))?;
         let mut out_tok = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut out_tok))?;
         if self.tok_hist.len() <= pos as usize {
@@ -1202,6 +1210,104 @@ impl FlintGpu {
         self.tok_hist[pos as usize] = tok;
         self.record_kv_written(pos as usize, &[tok]);
         Ok((out_tok[0], secs))
+    }
+
+    /// Measure neural proposals against the exact scalar target, not the FP16 prefill verifier.
+    pub fn benchmark_dflash(&mut self, gpu: &Gpu, g: &Gguf, sc: &Sidecar, path: &std::path::Path, prompt: &[u32], n: usize) -> Result<()> {
+        use std::time::Instant;
+        anyhow::ensure!(self.cfg.n_layer == 49 && self.cfg.n_embd == 2048 && self.cfg.vocab_size == 150144,
+            "expected Flint v1.1 target");
+        anyhow::ensure!(!prompt.is_empty() && n >= 2 && prompt.len().saturating_add(n) <= self.ctx as usize,
+            "DFlash2 requires a prompt and at least two output tokens fitting the context");
+        let mut draft = crate::qwen4_dflash2_gpu::Qwen4DFlash2Gpu::open(path, g, sc, gpu, 8)?;
+        let h = &self.keep[self.i_h];
+        let pack = pipe_q4_op(gpu, Q4_OP_PACK_TAP_F16, 1, h, draft.taps_buf(), h, h, h, h)?;
+        let e = self.cfg.n_embd;
+        let layers = &draft.cfg.target_layers;
+        let pushes: Vec<_> = (0..layers.len() as u32).map(|i| {
+            q4_op_push(Q4_OP_PACK_TAP_F16, e, layers.len() as u32 * e, i * e, 0, 0, 0.0, 0.0)
+        }).collect();
+        let tapped = {
+            let mut items = Vec::new();
+            for (idx, FlStep(pi, push, x, y, bar)) in self.steps_m1.iter().enumerate() {
+                // GGUF lists layer inputs (6 = residual after zero-based layer 5).
+                if let Some(i) = layers.iter().position(|&l| self.layer_starts[l] == idx) {
+                    items.push(Item::Dispatch2(&pack, &pushes[i], e.div_ceil(512), 1, true));
+                }
+                items.push(Item::Dispatch2(&self.pipes[*pi], push, *x, *y, *bar));
+            }
+            gpu.record_items(&items)?
+        };
+        self.reset_state();
+        let mut next = 0;
+        for (pos, &tok) in prompt.iter().enumerate() {
+            next = self.step(gpu, tok, pos as u32)?.0;
+        }
+        let mut reference = vec![next];
+        let start = Instant::now();
+        for pos in prompt.len()..prompt.len() + n - 1 {
+            next = self.step(gpu, next, pos as u32)?.0;
+            reference.push(next);
+        }
+        let scalar_s = start.elapsed().as_secs_f64();
+        self.reset_state();
+        draft.reset_state(gpu)?;
+        draft.observe_tokens(gpu, sc, prompt)?;
+        for (pos, &tok) in prompt.iter().enumerate() {
+            next = self.step_cmd(gpu, tok, pos as u32, Some(&tapped))?.0;
+            draft.commit_staged_taps(gpu, 1, pos as u32)?;
+        }
+        anyhow::ensure!(next == reference[0], "tapped prompt diverged");
+        let mut emb = vec![0.0; e as usize];
+        let mut block = Vec::new();
+        let mut emitted = 1;
+        let mut stats = FlintSpecStats::default();
+        let mut draft_s = 0.0;
+        let start = Instant::now();
+        while emitted < n {
+            let begin = Instant::now();
+            self.embed_token(next, &mut emb);
+            let pos = (prompt.len() + emitted - 1) as u32;
+            draft.propose_block(gpu, next, &emb, pos, &mut block)?;
+            draft_s += begin.elapsed().as_secs_f64();
+            stats.passes += 1;
+            let width = block.len().min(n - emitted);
+            stats.drafted += width.saturating_sub(1);
+            for i in 0..width {
+                let tok = next;
+                let p = pos + i as u32;
+                next = self.step_cmd(gpu, tok, p, Some(&tapped))?.0;
+                anyhow::ensure!(next == reference[emitted], "scalar mismatch at token {emitted}");
+                emitted += 1;
+                let begin = Instant::now();
+                draft.commit_staged_taps(gpu, 1, p)?;
+                draft.observe_tokens(gpu, sc, &[tok])?;
+                draft_s += begin.elapsed().as_secs_f64();
+                if i + 1 == width || next != block[i + 1] { break; }
+                stats.accepted += 1;
+            }
+        }
+        let wall = start.elapsed().as_secs_f64();
+        println!("Flint DFlash2 scalar verification: exact={emitted}/{n} rounds={} accepted={}/{} scalar={:.2} t/s wall={:.2} t/s draft+commit={:.2} ms/round",
+            stats.passes, stats.accepted, stats.drafted, (n-1) as f64 / scalar_s, (n-1) as f64 / wall, 1000.0 * draft_s / stats.passes as f64);
+        // Isolate the existing batched verifier with perfect proposals. Never emit its predictions.
+        if self.prefill.is_some() && n > 8 {
+            self.reset_state();
+            for (pos, &tok) in prompt.iter().enumerate() { self.step(gpu, tok, pos as u32)?; }
+            let mut matches = 0;
+            let mut seconds = 0.0;
+            let rounds = (n - 1) / 8;
+            for i in 0..rounds {
+                let j = i * 8;
+                let (pred, secs) = self.verify_burst(gpu, &reference[j..j + 8], (prompt.len() + j) as u32)?;
+                matches += pred.iter().zip(&reference[j + 1..]).filter(|(a, b)| a == b).count();
+                seconds += secs;
+            }
+            println!("FP16 verifier diagnostic (teacher-forced): matches={matches}/{} GPU={:.2} ms/block",
+                rounds * 8, seconds * 1000.0 / rounds as f64);
+            self.reset_state();
+        }
+        Ok(())
     }
 
     /// `M = 1` step returning `(predicted_next_token, logits[..vocab_size], gpu_secs)` for PPL/NLL.
