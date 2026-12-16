@@ -56,6 +56,23 @@ target/release/perf_qwen4 --model "$m" --ctx 8192 --pp 512
 target/release/perf_qwen4 --model "$m" --ctx 8192 --ppl README.md --max-tokens 512
 ```
 
+### Draft-depth check on the tuned build
+
+`perf_qwen4 --model "$m" --ctx 8192 --parity --gen 257 --n-draft N`, one run per depth, same synthetic prompt. Every output matched its plain reference, including after rejections. No DFlash weights were installed.
+
+| N | Accepted | Tokens/round | Draft GPU s | Verify GPU s | Wall tok/s |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 122/134 | 1.92 | 0.236 | 4.608 | 48.22 |
+| 2 | 146/220 | 2.34 | 0.336 | 5.248 | 38.60 |
+| 3 | 162/282 | 2.73 | 0.519 | 4.444 | 41.39 |
+| 7 | 173/581 | 3.10 | 0.955 | 5.794 | 32.47 |
+
+Keep `--n-draft 1` for this MTP head. Verification dominates. Separate `--profile` measurements of state replay averaged 1.66 ms for one committed token and 1.89 ms for two. Disabling replay gave 49.71 tok/s once but used 19.84 rather than 19.59 GiB; that single sample does not justify a default change.
+
+Loopback streaming, temperature zero, no reasoning, 64 generated tokens, zero cached prompt tokens, measured from first to last content delta (63 intervals): plain **27.55/27.74**, one draft **40.13/42.51**, three drafts **35.63/38.01** tok/s for a tides explanation and Python merge sort respectively. All returned the same text per prompt. The original one-draft build measured **39.62/40.88**. Single samples, not a sustained speed claim.
+
+At `--ctx 131072 --pos 125000`, full GPU steps took 33.51 ms (M=1) and 83.97 ms (M=8). The separate `--long-test 125000` retrieved `582139` correctly with 1,131.5 prompt tok/s and 20.93 GiB allocated.
+
 ## Verified Benchmarks Across Context Lengths (`main @ 99a6532`)
 
 Measured on **Intel Core Ultra X7 358H / Arc B390 iGPU** (35 W PL1 / 60 W PL2 laptop, Mesa 26.2.5 ANV Vulkan 1.4, `Qwen4-35B-A3B-UD-IQ4_XS`, `gdn=f16`, `replay_ssm=true`, `batch_m=8`, explicit SIMD32).

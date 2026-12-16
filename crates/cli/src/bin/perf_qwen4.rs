@@ -564,6 +564,17 @@ fn main() -> Result<()> {
         if do_profile {
             q4.reset_state(&gpu)?;
             q4.profile_categories(&gpu, 760, prof_pos)?;
+            if q4.replay_ssm && q4.batch_m >= 2 {
+                // One-draft MTP commits either the input alone or the input and accepted draft.
+                for kept in [1, 2] {
+                    let mut secs = 0.0;
+                    for _ in 0..4 {
+                        q4.step_verify_slice(&gpu, &[760, 760], prof_pos, None)?;
+                        secs += q4.commit_state(&gpu, kept)?;
+                    }
+                    println!("[replay kept={kept}] {:.3} ms/round", secs * 1000.0 / 4.0);
+                }
+            }
         }
 
         if let Some(ref fpath) = ppl_file {
