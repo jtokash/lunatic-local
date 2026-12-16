@@ -730,6 +730,20 @@ fn batched_m4_kernels_and_moe_dedup_match_cpu_ref() {
             for v in &mut want { *v *= w_scale[eid] * rw[slot]; }
             assert_close(&format!("nvfp4_dedup dn slot {slot}"), &got_dn[slot * rows..(slot + 1) * rows], &want, 1e-4);
         }
+        // Compare every routed slot, including the second half of the batched grid.
+        #[cfg(target_os = "linux")]
+        if gpu.coopmat.f16_m == 8 {
+            let slots = (m_batch * k_exp) as u32;
+            let decode = pipe_nvfp4_id_m_opt(&gpu, 1, false, true, &bc, &bp, &ba2, &bs2, &b_ids, &bws, &brw, &bo).unwrap();
+            let verify = pipe_nvfp4_id_m_opt(&gpu, m_batch as u32, false, true, &bc, &bp, &ba2, &bs2, &b_dedup, &bws, &brw, &bo).unwrap();
+            let run = |pipe: &vk::Pipe, width| {
+                gpu.run_items(&[Item::Dispatch2(pipe, bytemuck::bytes_of(&pc_dn), (rows as u32).div_ceil(width), slots, true)], 1).unwrap();
+                read_f32(&gpu, &bo, slots as usize * rows)
+            };
+            let expected = run(&decode, 16);
+            gpu.write_buf(&bo, bytemuck::cast_slice(&vec![f32::NAN; expected.len()])).unwrap();
+            assert_eq!(run(&verify, 8), expected);
+        }
         codes.clear();
     }
 
