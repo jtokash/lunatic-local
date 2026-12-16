@@ -64,3 +64,18 @@ Three fresh processes per prompt, 128 tokens each, median (range). Compare withi
 | Code | 55.91 (55.64–56.00) | 47.00 (46.52–47.55) | 23.19 | 88 / 70 | 9.22 |
 
 All 768 token IDs and each continuation matched. A separate 4096-context run with `" example"` repeated 2550 times followed by `" Write a Python merge sort function."` matched 65/65 tokens and continuation logits across the sliding-window ring wrap. README PPL512 remained 51.3173. Staging taps for a single commit per round instead of one per pair did not reliably beat scalar on either workload, so that variant was dropped. The server stays on scalar decoding. GPU pair time is not delivered-token throughput: a rejected proposal can consume a full pair while advancing only one token.
+
+### Draft cost experiments (not enabled)
+
+With `--verify-pair`, the same 128-token prompts and an unchanged NVFP4 target, reducing `LUNATIC_DFLASH2_VOCAB` saved draft work but required more rounds. One process per cell, so use these as screening results, not speedup claims:
+
+| Draft / shortlist | Prose rounds / tok/s | Code rounds / tok/s |
+|---|---:|---:|
+| Q8_0 / 49152 | 45 / 50.10 | 70 / 43.05 |
+| Q8_0 / 16384 | 47 / 49.27 | 72 / 42.96 |
+| Q8_0 / 8192 | 50 / 50.13 | 72 / 42.93 |
+| Q4_K_M / 49152 | 47 / 49.75 | 75 / 40.63 |
+
+Separately, caching two top candidates per lane reduced isolated top-16 selection time (1.07 to 0.86 ms), including a stress case with all 16 winners in one lane. Across three alternating Q8_0 pairs per prompt, median delivered throughput went from 55.76 to 56.59 tok/s for prose but from 46.89 to 45.70 for code. All 20 runs across both experiments matched scalar tokens and continuation logits. Kept the original shader and shortlist.
+
+The code prompt required 88 GPU pairs for 127 predictions. At ~23 ms/pair and ~55.5 scalar tok/s, that leaves at most ~4 ms per round for all other work across 70 rounds. Draft and commit alone cost ~9 ms/round. Eliminating the entire selection kernel would not close that gap.
