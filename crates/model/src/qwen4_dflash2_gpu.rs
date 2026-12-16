@@ -875,12 +875,13 @@ impl Qwen4DFlash2Gpu {
                 ));
                 meta.push((p_ap, (nh + nkv) as u32, bs32, 1, true));
 
+                let split_ring = flint && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
                 let p_ar = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
                         gpu,
                         Q4_OP_DF2_ATTN_RING,
-                        1,
+                        if split_ring { 8 } else { 1 },
                         &keep[i_blk_q],
                         &keep[k_ring_idxs[il]],
                         &keep[v_ring_idxs[il]],
@@ -899,7 +900,7 @@ impl Qwen4DFlash2Gpu {
                     if flint && dg.meta.get_bool("dflash.attention.causal") == Some(false) { 1.0 } else { 0.0 },
                     0.0,
                 ));
-                meta.push((p_ar, nkv as u32, bs32, 1, true));
+                meta.push((p_ar, (if split_ring { nh } else { nkv }) as u32, bs32, 1, true));
 
                 add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_out, i_blk_attn_f16, i_blk_sub_f32, true)?;
                 let p_ac1 = push_pipe(

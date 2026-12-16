@@ -51,6 +51,48 @@ fn max_diff(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn df2_split_ring() {
+    let Ok(gpu) = Gpu::new() else { return };
+    if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }
+    let packed = |n: usize, seed: usize| {
+        let vals: Vec<_> = (0..n).map(|i| {
+            let x = ((i * 7919 + seed) % 65537) as f32 / 32768.0 - 1.0;
+            half::f16::from_f32(x).to_bits()
+        }).collect();
+        let buf = gpu.alloc(2 * n as u64).unwrap();
+        gpu.write_buf(&buf, bytemuck::cast_slice(&vals)).unwrap();
+        buf
+    };
+    let n = 8 * 32 * 128;
+    let q = upload_f32(&gpu, &(0..n).map(|i| (i as f32 * 0.15).sin()).collect::<Vec<_>>());
+    let k = packed(2048 * 8 * 128, 315);
+    let v = packed(2048 * 8 * 128, 41971);
+    let noise = packed(2 * 8 * 8 * 128, 0);
+    let pc = q4_op_push(Q4_OP_DF2_ATTN_RING, 32, 8, 128, 2048, 8, 1.0, 0.0);
+    for ctx in [0u32, 123, 2563] {
+        let frame = upload_f32(&gpu, &[f32::from_bits(ctx), 0.0, 0.0, 0.0]);
+        let run = |split, heads| {
+            let output = upload_f32(&gpu, &vec![f32::NAN; n / 2]);
+            let pipe = pipe_q4_op(&gpu, Q4_OP_DF2_ATTN_RING, split, &q, &k, &v, &noise, &output, &frame).unwrap();
+            let items = [vk::Item::Dispatch2(&pipe, &pc, heads, 8, false)];
+            gpu.run_items(&items, 1).unwrap();
+            read_u32(&gpu, &output, n / 2)
+        };
+        let serial = run(1, 8);
+        // One split workgroup owns just one query head, not a full GQA group.
+        assert_eq!(run(8, 1)[64], f32::NAN.to_bits());
+        let split = run(8, 32);
+        let a = bytemuck::cast_slice::<_, u16>(&serial);
+        let b = bytemuck::cast_slice::<_, u16>(&split);
+        let unpack = |bits| half::f16::from_bits(bits).to_f32();
+        for (&x, &y) in a.iter().zip(b) {
+            assert!((unpack(x) - unpack(y)).abs() <= 0.0005, "ctx={ctx}: {} != {}", unpack(x), unpack(y));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn df2_block_visibility() {
     let Ok(gpu) = Gpu::new() else { return };
     if !gpu.coopmat.supported || gpu.coopmat.f16_m != 8 { return; }

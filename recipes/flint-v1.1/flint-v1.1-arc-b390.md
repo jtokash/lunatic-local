@@ -79,3 +79,31 @@ With `--verify-pair`, the same 128-token prompts and an unchanged NVFP4 target, 
 Separately, caching two top candidates per lane reduced isolated top-16 selection time (1.07 to 0.86 ms), including a stress case with all 16 winners in one lane. Across three alternating Q8_0 pairs per prompt, median delivered throughput went from 55.76 to 56.59 tok/s for prose but from 46.89 to 45.70 for code. All 20 runs across both experiments matched scalar tokens and continuation logits. Kept the original shader and shortlist.
 
 The code prompt required 88 GPU pairs for 127 predictions. At ~23 ms/pair and ~55.5 scalar tok/s, that leaves at most ~4 ms per round for all other work across 70 rounds. Draft and commit alone cost ~9 ms/round. Eliminating the entire selection kernel would not close that gap.
+
+### Split draft attention on Xe
+
+The Q8_0 drafter already uses XMX. A smaller 32-row XMX tile matched the 64-row projection exactly, but didn't consistently reduce wall time. The retained optimization instead distributes each draft query head over eight SIMD32 subgroups and merges their softmax accumulators. This changes draft rounding, not target arithmetic. It applies to Flint DFlash2 on Linux Xe, not Qwen4 or the native server path.
+
+Use the paired command with `--ctx 2048 --iters 128` and this prompt to reproduce the longer case:
+
+```bash
+p="<|user|>$(printf ' example%.0s' {1..1536}) Write a Python merge sort function.<|assistant|>"
+```
+
+Three fresh processes each, 128 output tokens, excluding prompt ingestion. Median scalar on the split runs: **52.81 tok/s**. All six paired runs used 30 rounds and 70 target pairs, accepted 97/209 proposals, and matched scalar tokens and continuation logits exactly.
+
+| Draft attention | Draft + commit ms/round | Delivered tok/s median (range) |
+|---|---:|---:|
+| Serial | 20.55 | 54.87 (54.58–54.88) |
+| Eight stripes | 14.82 | 59.19 (58.60–59.96) |
+
+The +7.9% gain over serial drafting is specific to this long, repetitive prompt. Single-run checks on shorter inputs, with no consistent advantage over scalar:
+
+| Prompt | Scalar in split run | Serial drafting | Split drafting |
+|---|---:|---:|---:|
+| Raw prose, 128 | 55.36 | 55.83 | 56.61 |
+| Raw code, 128 | 55.86 | 47.63 | 47.20 |
+| Chat prose, 256 | 55.66 | 55.23 | 55.44 |
+| Chat code, 256 | 55.70 | 59.60 | 60.14 |
+
+Chat here wraps the same text with `<|user|>` and `<|assistant|>` as in `Engine::render_chat_flint`. Both framing and output length changed, so don't attribute the acceptance difference to framing alone. These are greedy `perf_flint` measurements, not HTTP or sampled generation.
