@@ -231,11 +231,12 @@ pub enum ModelGraph {
 pub enum Backend {
     #[cfg(feature = "vulkan")]
     Vulkan {
-        g: gguf::Gguf,
-        sc: sidecar::Sidecar,
-        gpu: vk::Gpu,
+        // Rust drops fields in order: recorded commands and buffers need the device and mappings alive.
         graph: ModelGraph,
         vision: Option<Mutex<VisionSlot>>,
+        gpu: vk::Gpu,
+        sc: sidecar::Sidecar,
+        g: gguf::Gguf,
     },
     #[cfg(feature = "cuda")]
     Cuda(CudaGraph),
