@@ -2,6 +2,24 @@
 use std::process::Command;
 
 #[test]
+fn reject_conflicting_widths() {
+    let output = Command::new(env!("CARGO_BIN_EXE_perf_flint"))
+        .args(["--model", "nonexistent.gguf", "--verify-pair", "--verify-four"])
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("choose one verification width"));
+}
+
+#[test]
+fn adaptive_needs_pair_verification() {
+    let output = Command::new(env!("CARGO_BIN_EXE_perf_flint"))
+        .args(["--model", "nonexistent.gguf", "--adaptive"])
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--adaptive requires --verify-pair"));
+}
+
+#[test]
 fn missing_flint_draft_is_not_silently_ignored() {
     let output = Command::new(env!("CARGO_BIN_EXE_perf_flint"))
         .args(["--model", "nonexistent.gguf", "--dflash"])
@@ -19,6 +37,10 @@ fn flint_draft_matches_scalar_across_partial_blocks() {
     if cfg!(target_os = "linux") && vk::Gpu::new().is_ok_and(|g| g.coopmat.supported && g.coopmat.f16_m == 8) {
         let log = check_draft(&["--verify-pair"], "Q8 pair: exact=34/34");
         assert!(log.contains("continuation=exact"), "{log}");
+        let log = check_draft(&["--verify-four"], "Q8 four: exact=34/34");
+        assert!(log.contains("continuation=exact"), "{log}");
+        let log = check_draft(&["--verify-pair", "--adaptive"], "Q8 pair: exact=34/34");
+        assert!(log.contains("continuation=exact") && log.contains("native_tail="), "{log}");
     }
 }
 

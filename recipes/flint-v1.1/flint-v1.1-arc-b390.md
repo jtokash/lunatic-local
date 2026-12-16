@@ -109,3 +109,27 @@ The +7.9% gain over serial drafting is specific to this long, repetitive prompt.
 Chat here wraps the same text with `<|user|>` and `<|assistant|>` as in `Engine::render_chat_flint`. Both framing and output length changed, so don't attribute the acceptance difference to framing alone. These are greedy `perf_flint` measurements, not HTTP or sampled generation.
 
 A separate wraparound check used `--ctx 4096 --iters 128`, the first 8,500 Unicode characters of `README.md` at `7379513`, then a newline and `Summarize the document in six bullet points for an engineer.` inside the same chat framing (2,896 input tokens). One run each: serial drafting **43.28** vs split **48.77 tok/s**, draft + commit 21.80 vs 14.74 ms/round. Both used 47 rounds, accepted 80/324 proposals and matched every scalar output and continuation logit. Native remained faster at 51.76–51.86 tok/s. Also tested `LUNATIC_DFLASH2_VOCAB=150144` on both raw prompts: code acceptance stayed at 57/487 and throughput fell to 45.62 tok/s; prose reached 55.83. Neither justifies changing the shortlist or server defaults.
+
+### Four-row verification and adaptive fallback (Xe benchmark only)
+
+Use **one** of `--verify-pair` or `--verify-four` with `--dflash`. Both share NVFP4 dense weight reads across Q8 inputs, route experts independently and use scalar steps for incomplete groups. `--adaptive` optionally switches to native for the rest of this generation. It does not select a width or change the server.
+
+```bash
+target/release/perf_flint --model models/Flint-v1.1-NVFP4/Flint-v1.1-NVFP4.gguf \
+  --ctx 2048 --dflash models/Flint-DFlash2/Flint-DFlash2-Q8_0.gguf \
+  --prompt "$p" --iters 128 --verify-four --adaptive
+```
+
+Every eight rounds, compare elapsed decode time to the cost of the same token count at the median of the last eight tapped prompt steps (or fewer if shorter). After at least 24 rounds, fall back if lost time exceeds four native steps overall **and** two in the latest window. `native_tail` counts subsequent native steps. This uses neither reference tokens nor reference timings. An earlier 16-round threshold gave up on the long prompt before a highly predictable stretch, dropping to 46.24 tok/s. The 24-round guard reached 64.46 on that prompt. Other workloads can still change after the decision.
+
+| Workload | Pair tok/s | Four tok/s | Interpretation |
+|---|---:|---:|---|
+| 1536 repetitions + Python, 128 outputs | 60.11 | 64.38 | Median of three per width, two fixed and one adaptive with no fallback. Four used 43 batches vs 70 pairs, with identical acceptance (97/209). Native ~53. |
+| Chat code, 256 outputs | 59.73 | 60.42 | One adaptive pass each, no fallback. Native ~56. |
+| Raw code, 128 outputs | 51.17 | 47.02 | One adaptive pass each, both switched after 35 generated steps. Native ~56. |
+
+The 2,896-token README wraparound test with adaptive four-row verification matched 128/128 tokens and continuation logits. It switched to native for the final 36 steps and delivered 48.47 tok/s vs 51.06 native.
+
+On raw code, fixed pairs ran at 46.19–47.34 tok/s in three processes. Adaptive pairs reached 50.98–51.37 in four runs (including the earlier policy, which made the same decision at round 24). Fallback reduces losses, not the time already spent. Use native when acceptance is uncertain. Rates exclude loading and prompt processing; all comparisons check greedy output and next-step logits.
+
+**Rejected expert reuse:** tracing all 47 MoE layers across 88 raw-code and 146 chat-code pairs found 1.19 and 1.02 common experts per pair per layer, respectively. Sharing gate/up reads would avoid at most ~66 and ~57 MB per pair before cache effects. A fused matching kernel reached 47.13 vs 46.11 on raw code, but 57.24 vs 61.13 on chat code. Kept independent routing.

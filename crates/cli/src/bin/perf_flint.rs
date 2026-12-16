@@ -261,7 +261,10 @@ fn main() -> Result<()> {
         }
     };
 
-    anyhow::ensure!(!has("--verify-pair") || has("--dflash"), "--verify-pair requires --dflash");
+    anyhow::ensure!(!(has("--verify-pair") && has("--verify-four")), "choose one verification width");
+    let verify = has("--verify-pair") || has("--verify-four");
+    anyhow::ensure!(!has("--adaptive") || verify, "--adaptive requires --verify-pair or --verify-four");
+    anyhow::ensure!(!verify || has("--dflash"), "--verify-pair/--verify-four require --dflash");
     if has("--dflash") {
         anyhow::ensure!(flag_s("--dflash").is_some_and(|s| !s.starts_with("--")), "--dflash requires a draft GGUF path");
         anyhow::ensure!(!use_cuda && cfg!(target_os = "linux") && batch_b <= 1 && tp_size == 1,
@@ -313,8 +316,9 @@ fn main() -> Result<()> {
         let cfg = model::flint::FlintConfig::from_gguf(&g)?;
         let tok = tokenizer::Tokenizer::from_gguf(&g)?;
         let gpu = vk::Gpu::new()?;
-        let mut fl = if has("--verify-pair") {
-            model::flint_gpu::FlintGpu::new_pair_probe(&g, &cfg, &sc, &gpu, ctx)?
+        let mut fl = if verify {
+            let width = if has("--verify-four") { 4 } else { 2 };
+            model::flint_gpu::FlintGpu::new_verify_probe(&g, &cfg, &sc, &gpu, ctx, width, has("--adaptive"))?
         } else {
             model::flint_gpu::FlintGpu::new_with_dense(&g, &cfg, &sc, &gpu, ctx, dense.as_deref())?
         };

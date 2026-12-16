@@ -451,7 +451,9 @@ pub struct FlintGpu {
     pub last_prefix_hit: usize,
     pipes: Vec<Pipe>,
     keep: Vec<Buf>,
-    pair_pipes: std::collections::HashMap<usize, Pipe>,
+    verify_width: u32,
+    adaptive: bool,
+    verify_pipes: std::collections::HashMap<usize, Pipe>,
     steps_m1: Vec<FlStep>,
     layer_starts: Vec<usize>,
     cmd_m1: RecordedCmd,
@@ -476,6 +478,20 @@ pub struct FlintGpu {
     _dense_sc: Option<Sidecar>,
 }
 
+// Require both a cumulative loss and a recent loss in native-token equivalents.
+fn stop_drafting(rounds: usize, total_loss: f64, recent_loss: f64) -> bool {
+    rounds >= 24 && total_loss > 4.0 && recent_loss > 2.0
+}
+
+#[test]
+fn fallback_boundary() {
+    assert!(!stop_drafting(8, 6.0, 6.0)); // one slow start
+    assert!(!stop_drafting(16, 18.0, 9.0)); // a slow prefix can precede a long match
+    assert!(!stop_drafting(24, 6.0, 0.5)); // recovering
+    assert!(!stop_drafting(24, -5.0, 6.0)); // still ahead
+    assert!(stop_drafting(24, 12.0, 6.0));
+}
+
 impl FlintGpu {
     pub fn suffix_enabled(gpu: &Gpu) -> bool {
         // Xe's FP16 prefill verifier diverges from Q8-activation scalar decode.
@@ -495,18 +511,25 @@ impl FlintGpu {
         g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32,
         dense_path: Option<&std::path::Path>,
     ) -> Result<Self> {
-        Self::build(g, cfg, sc, gpu, ctx, dense_path, false)
+        Self::build(g, cfg, sc, gpu, ctx, dense_path, 1)
     }
 
     pub fn new_pair_probe(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
+        Self::new_verify_probe(g, cfg, sc, gpu, ctx, 2, false)
+    }
+
+    pub fn new_verify_probe(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32, width: u32, adaptive: bool) -> Result<Self> {
+        anyhow::ensure!(matches!(width, 2 | 4), "expected two or four verification rows");
         anyhow::ensure!(cfg!(target_os = "linux") && gpu.coopmat.supported && gpu.coopmat.f16_m == 8
             && cfg.n_expert_used == 6 && cfg.n_embd == 2048 && cfg.n_layer == 49
-            && std::env::var_os("FLINT_DENSE_OVERRIDE").is_none(), "pair verification requires Flint v1.1 on Xe");
-        Self::build(g, cfg, sc, gpu, ctx, None, true)
+            && std::env::var_os("FLINT_DENSE_OVERRIDE").is_none(), "batched verification requires Flint v1.1 on Xe");
+        let mut probe = Self::build(g, cfg, sc, gpu, ctx, None, width)?;
+        probe.adaptive = adaptive;
+        Ok(probe)
     }
 
     fn build(g: &Gguf, cfg: &FlintConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32,
-        dense_path: Option<&std::path::Path>, pair: bool) -> Result<Self> {
+        dense_path: Option<&std::path::Path>, verify_width: u32) -> Result<Self> {
         let env_path = std::env::var_os("FLINT_DENSE_OVERRIDE").map(std::path::PathBuf::from);
         let overlay = if let Some(path) = dense_path.or(env_path.as_deref()) {
             let alt = Gguf::open(path).context("opening Flint dense override")?;
@@ -665,8 +688,9 @@ impl FlintGpu {
         }
 
         // A rejected second input must not evict a live sliding-window entry.
-        anyhow::ensure!(!pair || pf_n_cap >= 2, "insufficient SWA ring padding");
-        let width = if pair { 2 } else { 1 };
+        let width = verify_width as usize;
+        let batched = width > 1;
+        anyhow::ensure!(!batched || pf_n_cap >= width, "insufficient SWA ring padding");
         let alloc_f32 = |keep: &mut Vec<Buf>, gpu: &Gpu, n: usize| alloc_f32(keep, gpu, n * width);
         let alloc_bytes = |keep: &mut Vec<Buf>, gpu: &Gpu, n: u64| alloc_bytes(keep, gpu, n * width as u64);
         // ---- Decode activation scratch (~4 MiB) ----
@@ -714,19 +738,19 @@ impl FlintGpu {
         // ---- Build static M=1 decode command buffer (~600 dispatches!) ----
         let d = &keep[i_dummy];
         let mut steps_m1: Vec<FlStep> = Vec::with_capacity(700);
-        anyhow::ensure!(!pair || max_sk <= 8, "Xe split-K reduction supports at most 8 splits");
-        let mut pair_pipes = std::collections::HashMap::new();
+        anyhow::ensure!(!batched || max_sk <= 8, "Xe split-K reduction supports at most 8 splits");
+        let mut verify_pipes = std::collections::HashMap::new();
         let mut dense = |w: &FlDenseW, pipes: &mut Vec<Pipe>, xf, q8, sa, out| -> Result<_> {
             let step = w.pipe_decode(gpu, &keep, pipes, xf, q8, sa, out, i_zero_id, i_one_f32, i_dummy, i_tab)?;
-            if pair {
+            if batched {
                 let pipe = match w.canon {
                     Canonical::Nvfp4 => gpu.new_pipe_sg(GEMV_NVFP4_ID_SPV,
                         &[&keep[w.ci], &keep[w.pi], &keep[q8], &keep[sa], &keep[i_zero_id], &keep[w.i_ws], &keep[i_one_f32], &keep[out]],
-                        20, 256, &[(0, 1), (1, (w.k <= 2048) as u32), (2, 0), (3, 1)], 32)?,
-                    Canonical::F16 if out == i_router => pipe_q4_op(gpu, Q4_OP_GEMV_BF16, 2, &keep[w.ci], &keep[xf], &keep[out], d, d, d)?,
-                    _ => bail!("pair verification requires NVFP4 projections and F16 routers"),
+                        20, 256, &[(0, 1), (1, (w.k <= 2048) as u32), (2, 0), (3, verify_width - 1)], 32)?,
+                    Canonical::F16 if out == i_router => pipe_q4_op(gpu, Q4_OP_GEMV_BF16, verify_width, &keep[w.ci], &keep[xf], &keep[out], d, d, d)?,
+                    _ => bail!("batched verification requires NVFP4 projections and F16 routers"),
                 };
-                pair_pipes.insert(step.0, pipe);
+                verify_pipes.insert(step.0, pipe);
             }
             Ok(step)
         };
@@ -814,9 +838,9 @@ impl FlintGpu {
                     let p_shsw = push_pipe(&mut pipes, pipe_flint_op(gpu, FL_OP_SWIGLU_Q, kv_q8, &keep[i_sh_gate], &keep[i_sh_up], d, d, &keep[i_sh_q8], &keep[i_sh_sa], d, d)?);
                     steps_m1.push(FlStep(p_shsw, q4_op_push(FL_OP_SWIGLU_Q, n_ff_sh as u32, (n_ff_sh / 32) as u32, 0, 0, 0, 0.0, 0.0), ((n_ff_sh / 32) as u32).div_ceil(8), 1, false));
 
-                    anyhow::ensure!(!pair || [w_gate_exps, w_up_exps, w_down_exps].iter().all(|w| w.canon == Canonical::Nvfp4)
-                        && n_ff_exp == 512, "pair verification requires Flint NVFP4 experts");
-                    let gate_mode = if pair { 2 } else { 0 };
+                    anyhow::ensure!(!batched || [w_gate_exps, w_up_exps, w_down_exps].iter().all(|w| w.canon == Canonical::Nvfp4)
+                        && n_ff_exp == 512, "batched verification requires Flint NVFP4 experts");
+                    let gate_mode = if batched { 2 } else { 0 };
                     let (peg, pusheg, gegx, gegy) = w_gate_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_gate, gate_mode, k_exp as u32, i_tab)?;
                     let (peu, pusheu, geux, geuy) = w_up_exps.pipe_decode(gpu, &keep, &mut pipes, i_xn_q8, i_xn_sa, i_exp_ids, i_exp_rw, i_ffn_up, gate_mode, k_exp as u32, i_tab)?;
                     let (psd, pushsd, gsdx, gsdy) = dense(w_sh_down, &mut pipes, i_dummy, i_sh_q8, i_sh_sa, i_sh_down)?;
@@ -889,7 +913,9 @@ impl FlintGpu {
             last_spec: FlintSpecStats::default(),
             pipes,
             keep,
-            pair_pipes,
+            verify_width,
+            adaptive: false,
+            verify_pipes,
             steps_m1,
             layer_starts,
             cmd_m1,
@@ -1273,14 +1299,15 @@ impl FlintGpu {
                     items.push(Item::Dispatch2(&pack, &pushes[i], e.div_ceil(512), width, true));
                 }
                 // Dense projections share weights. All other steps index tokens along Y.
-                let paired = self.pair_pipes.get(pi).filter(|_| width == 2);
-                let gy = if paired.is_some() { *y } else { *y * width };
-                items.push(Item::Dispatch2(paired.unwrap_or(&self.pipes[*pi]), push, *x, gy, *bar));
+                let dense = self.verify_pipes.get(pi).filter(|_| width > 1);
+                let gy = if dense.is_some() { *y } else { *y * width };
+                items.push(Item::Dispatch2(dense.unwrap_or(&self.pipes[*pi]), push, *x, gy, *bar));
             }
             Ok(gpu.record_items(&items)?)
         };
         let tapped = record(1)?;
-        let pair = if self.pair_pipes.is_empty() { None } else { Some(record(2)?) };
+        let batch = self.verify_width as usize;
+        let verify = if batch == 1 { None } else { Some(record(self.verify_width)?) };
         self.reset_state();
         let mut next = 0;
         for (pos, &tok) in prompt.iter().enumerate() {
@@ -1298,20 +1325,27 @@ impl FlintGpu {
         self.reset_state();
         draft.reset_state(gpu)?;
         draft.observe_tokens(gpu, sc, prompt)?;
+        // Calibrate from prompt steps, never from the reference continuation.
+        let mut costs = [0.0; 8];
         for (pos, &tok) in prompt.iter().enumerate() {
-            next = self.step_cmd(gpu, tok, pos as u32, Some(&tapped))?.0;
+            (next, costs[pos % 8]) = self.step_cmd(gpu, tok, pos as u32, Some(&tapped))?;
             draft.commit_staged_taps(gpu, 1, pos as u32)?;
         }
         anyhow::ensure!(next == reference[0], "tapped prompt diverged");
         let mut emb = vec![0.0; e as usize];
-        let mut pair_emb = vec![0.0; 2 * e as usize];
-        let mut pair_secs = 0.0;
-        let mut pairs = 0;
+        let mut embeddings = vec![0.0; batch * e as usize];
+        let mut verify_secs = 0.0;
+        let mut batches = 0;
         let mut block = Vec::new();
         let mut emitted = 1;
         let mut stats = FlintSpecStats::default();
+        let samples = &mut costs[..prompt.len().min(8)];
+        samples.sort_by(f64::total_cmp);
+        let native_step = samples[samples.len() / 2];
+        let mut native_tail = 0;
         let mut draft_s = 0.0;
         let start = Instant::now();
+        let mut previous_loss = 0.0;
         while emitted < n {
             let begin = Instant::now();
             self.embed_token(next, &mut emb);
@@ -1324,22 +1358,22 @@ impl FlintGpu {
             let mut i = 0;
             while i < width {
                 let p = pos + i as u32;
-                let mut pred = [0u32; 2];
-                let count = if let Some(cmd) = pair.as_ref().filter(|_| i + 1 < width) {
-                    self.embed_token(next, &mut pair_emb[..e as usize]);
-                    self.embed_token(block[i + 1], &mut pair_emb[e as usize..]);
-                    gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&pair_emb))?;
-                    gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&[p, 0, 0, 2]))?;
-                    pair_secs += gpu.submit_recorded(cmd)?;
-                    pairs += 1;
-                    gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
-                    2
+                let mut pred = [0u32; 4];
+                let count = if let Some(cmd) = verify.as_ref().filter(|_| i + batch <= width) {
+                    for (&tok, row) in block[i..i + batch].iter().zip(embeddings.chunks_mut(e as usize)) {
+                        self.embed_token(tok, row);
+                    }
+                    gpu.write_buf(&self.keep[self.i_h], bytemuck::cast_slice(&embeddings))?;
+                    gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&[p, 0, 0, self.verify_width]))?;
+                    verify_secs += gpu.submit_recorded(cmd)?;
+                    batches += 1;
+                    gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred[..batch]))?;
+                    batch
                 } else {
                     pred[0] = self.step_cmd(gpu, next, p, Some(&tapped))?.0;
                     1
                 };
-                // Rejecting the second input leaves one speculative KV row. The next
-                // causal step overwrites it before reading it; never publish its taps.
+                // Causal steps overwrite rejected KV rows before reading them. Commit only consumed taps.
                 let mut used = 0;
                 let mut rejected = false;
                 for &token in &pred[..count] {
@@ -1358,16 +1392,31 @@ impl FlintGpu {
                 i += used;
                 if rejected { break; }
             }
+            if self.adaptive && stats.passes % 8 == 0 {
+                let loss = start.elapsed().as_secs_f64() / native_step - (emitted - 1) as f64;
+                if stop_drafting(stats.passes, loss, loss - previous_loss) {
+                    native_tail = n - emitted;
+                    while emitted < n {
+                        let p = (prompt.len() + emitted - 1) as u32;
+                        next = self.step(gpu, next, p)?.0;
+                        anyhow::ensure!(next == reference[emitted], "native fallback mismatch at {emitted}");
+                        emitted += 1;
+                    }
+                }
+                previous_loss = loss;
+            }
         }
         let wall = start.elapsed().as_secs_f64();
+        if self.adaptive { println!("native_tail={native_tail} prompt_step={:.2} ms", native_step * 1000.0); }
         // Compare all next-step logits outside the timer to catch stale or rejected KV rows.
         let resumed = self.step_logits(gpu, next, continuation_pos)?.1;
         anyhow::ensure!(resumed == continuation, "continuation logits differ after verification");
-        let mode = if pair.is_some() { "Q8 pair" } else { "scalar verification" };
+        let mode = match batch { 4 => "Q8 four", 2 => "Q8 pair", _ => "scalar verification" };
         println!("Flint DFlash2 {mode}: exact={emitted}/{n} rounds={} accepted={}/{} scalar={:.2} t/s wall={:.2} t/s draft+commit={:.2} ms/round",
             stats.passes, stats.accepted, stats.drafted, (n-1) as f64 / scalar_s, (n-1) as f64 / wall, 1000.0 * draft_s / stats.passes as f64);
-        if pair.is_some() {
-            println!("Q8 pairs={pairs} continuation=exact GPU={:.2} ms/pair", pair_secs * 1000.0 / pairs.max(1) as f64);
+        if verify.is_some() {
+            let unit = if batch == 4 { "quad" } else { "pair" };
+            println!("Q8 {unit}s={batches} continuation=exact GPU={:.2} ms/{unit}", verify_secs * 1000.0 / batches.max(1) as f64);
             self.reset_state();
             return Ok(());
         }
