@@ -10,6 +10,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 | Platform | Backend | Status |
 |---|---|---|
 | **NVIDIA Blackwell** (RTX 5090, `sm_120a`, 32 GB GDDR7) | CUDA (native FP4/FP8 MMA + CUDA Graphs) | **Supported** (tuned & benchmarked) |
+| **NVIDIA DGX Spark** (`GB10`, ARM64 `sm_121a`, 48 SMs, 128 GB unified LPDDR5x) | CUDA (`sm_121a` FP4/FP8 MMA + `4×2` tiled FP8 `hc_down` + decode QSA indexer + paired DFlash2 ring attention + cgroup-safe UMA budget) | **Supported** (tuned & benchmarked — [`docs/superpowers/specs/2026-12-16-gb10-cuda-benchmarks.md`](docs/superpowers/specs/2026-12-16-gb10-cuda-benchmarks.md)) |
 | **NVIDIA Blackwell Mainstream** (1× or 2× RTX 5060 Ti 16GB PCIe `TP=1\|2`, `sm_120a`, 16/32 GB GDDR7, 36 SMs) | CUDA (Blackwell PDL + 1–8 bit `.qsc` 2-row/IMMA32 + HF `Qwen4-35B-A3B-NVFP4` + `DFlash2` PCIe `TP=2` + `< 20 GiB` auto `Q8_0`/`FP8` KV & OOM-guarded PLE) | **Supported** (tuned & benchmarked) |
 | **NVIDIA Ampere Workstation** (1× or 2× RTX A6000 PCIe / NVLink 3.0 `TP=1\|2`, `sm_86`, 48/96 GB GDDR6) | CUDA (`154.8 TFLOPS` `W8A16` + bit-exact `NVFP4→BF16` HMMA MoE + `IQ4_XS` header-cached 2-stage `IMMA.16832` + NVLink 3.0 / `PeerDmaFp8` + PCIe DMA overlap + auto 48 GB VRAM PLE/embed) | **Supported** (tuned & benchmarked) |
 | **NVIDIA Ampere Consumer** (1× or 2× RTX 3090 PCIe `TP=1\|2`, `sm_86`, 24/48 GB GDDR6X) | CUDA (native `IMMA.16816` `2*E2M1` + zero-NCCL PCIe `TP=2` CUDA Graphs) | **Supported** (tuned & benchmarked) |
@@ -110,7 +111,8 @@ CARGO_PROFILE_RELEASE_LTO=thin cargo build --release --bin perf_graph
 ./target/release/perf_graph --model models/Qwen3.5-4B-IQ4_XS.gguf --pp 512
 ./target/release/perf_graph --model models/Qwen3.5-4B-IQ4_XS.gguf --dflash models/qwen35-4b-dflash-Q4_K_M.gguf --n-gen 256
 
-# Native NVIDIA Blackwell + Ampere dual-arch CUDA build (embeds both sm_120a & sm_86 cubins, zero cuBLAS/NCCL, no glslc/Vulkan required)
+# Native NVIDIA CUDA build (defaults to sm_120a + sm_86 on x86_64, or sm_121a on Linux AArch64 / DGX Spark with CUDA 13+;
+# override with CUDA_ARCHS=sm_120a,sm_86,sm_121a; zero cuBLAS/NCCL, no glslc/Vulkan required)
 cargo build --release --no-default-features --features cuda --bins
 ```
 
@@ -119,6 +121,15 @@ cargo build --release --no-default-features --features cuda --bins
 ```bash
 # NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native safetensors + mtp.safetensors (w<=16 DSpark + SuffixHashTable, zero-cuBLAS, 18.93 GiB / 19,380 MiB VRAM @ 32K default)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
+
+# NVIDIA DGX Spark (GB10, ARM64 sm_121a, 128 GB unified LPDDR5x):
+# - Native HF Qwen4-35B-A3B-NVFP4 + Dflash2: 211–223 tok/s JSON, 153–177 tok/s code, 306.0 tok/s OpenAI "prediction" BurstEdit, 3,115 tok/s pp4096 (opt-in LUNATIC_DEVICE_PLE=1 pins 20.5B PLE on GPU)
+# - Inkling-2-Mini + Inco Inkling-2-Mini-DFlash2: 101.5 tok/s greedy / 103.2 tok/s @ T=0.6 (2.32x faster than M=1 T>0, 5/5 exact), 152.7 tok/s dynamic-shortlist HTTP, 3,438 tok/s pp2048, 32K NIAH PASS
+# - Qwen3.6-35B-A3B (UD-IQ4_XS) & Flint v1.1 (NVFP4): draft-free CUDA ShadowBurstDrafter + "prediction" BurstEdit -> 163.7–169.0 tok/s (2.26x) on Qwen3.6 and 147.3–148.0 tok/s (1.41x) on Flint
+./target/release/lunatic-local serve /path/to/Qwen4-35B-A3B-NVFP4 --draft /path/to/Qwen4-35B-A3B-Dflash2 --port 8080 --ctx 32768
+./target/release/lunatic-local serve /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --port 8080 --ctx 32768
+./target/release/perf_inkling --model /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --verify-parity
+./target/release/perf_inkling --model /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --verify-sampled
 
 # NVIDIA RTX 5090 single-user near-lossless overdrive (700–1,001 tok/s on code/structured generation)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768 --spec-margin 0.7
@@ -463,6 +474,16 @@ Measured on the identical AMD EPYC 7262 + RTX 3090 PCIe host on `unsloth/Qwen3.5
 
 Live HTTP E2E verified on `2× RTX 3090` (`TP=2`, `--ctx 131072`, `10,121 MiB / card` = `9.88 GiB / card`): `/v1/chat/completions`, `/v1/messages`, `/v1/decisions` (`3` Qs in **`611.0 ms`**, **`61.8%`** shared-state prefix cache hit, `disk_full=0.9881`, `action=clean_logs 0.9987`, `severity=0.9946`), and `/v1/systemone` (`2` Qs in **`536.2 ms`**, `sentiment=positive 0.9979`, `escalate=0.0161`).
 
+### 6. Native Speech-to-Text / ASR Audio Models on `1×` RTX 3090 (`sm_86`, `TP=1`, Zero `cuBLAS`)
+
+Native zero-`cuBLAS` CUDA (`sm_86` + `sm_120a`) speech-to-text inference (`lunatic-local transcribe`, `perf_cohere_asr`, `perf_nemotron_asr`) loads official HuggingFace `model.safetensors` checkpoints directly with on-the-fly quantization (`bf16`, `f16`, `q8_0`, `q5_0`, `q4_1`, `q4_0`, or `<enc>:<dec>`), double-buffered `cp.async.cg` `HMMA.16816.F32.F16` encoder GEMMs, register-only-softmax Tensor-Core FlashAttention-2 (`10–12 µs/layer`), pure `__dp4a` `L2::256B` decoder GEMVs with fused attention-to-`Q8_0` quantization, and full CUDA Graph capture (`STACK:0 LOCAL:0`, `0` `racecheck` hazards). Also includes the GPU-verified Mamba-2 SSM step kernel (`asr_nem_mamba2_step`, `< 1e-5` max err vs CPU) for `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`.
+
+| Audio Model (`1×` RTX 3090, `TP=1`) | `--quant` | VRAM | `10.02 s` EN (`total` / RTFx) | `25.68 s` EN (`total` / RTFx) | All 28 Official FLEURS Clips (`488.4 s`, 14 Langs) | Recipe |
+|---|---|---:|---:|---:|---|---|
+| **Cohere Transcribe 2.0 Nano (0.45B)** | **`q4_0` / `q4_1`** | **413 / 438 MiB** | **17.52 / 17.70 ms** (**571.9× / 566.0×**) | **39.94 / 40.92 ms** (**642.9× / 627.6×**) | **`0.99–1.00 s`** (**492.7×** pooled); `q8_0`/`f16`: **28/28 exact** vs PyTorch FP32 (`0.00%` diff, **449.0×**!) | [`cohere-transcribe-2.0-rtx3090.md`](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-rtx3090.md) |
+| **Cohere Transcribe 2.0 Full (2.15B)** | **`q4_1` / `q8_0`** | **1.44 / 2.30 GiB** | **40.44 / 45.06 ms** (**247.8× / 222.4×**) | **81.30 / 87.73 ms** (**315.9× / 292.7×**) | **`2.07 s`** (**235.7×** pooled, `0.50%` diff); `q8_0`/`f16`: **27/28 exact** (`0.10%` diff, **217.6×**!) | [`cohere-transcribe-2.0-rtx3090.md`](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-rtx3090.md) |
+| **Nemotron 3.5 ASR Streaming (0.6B)** | **`q4_1` / `f16`** | **520 / 1,331 MiB** | **17.91 / 20.93 ms** (**559.6× / 478.8×**) | **35.93 / 40.19 ms** (**714.7× / 638.9×**) | **`0.75 s`** (**647.9×–650.2×** pooled in `q4_1`/`q4_0`; `0.88 s` / **554.2×** in `f16`) | [`nemotron-3.5-asr-rtx3090.md`](recipes/nemotron-3.5-asr/nemotron-3.5-asr-rtx3090.md) |
+
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
 
 Measured live on full-power `300 W` `2× NVIDIA RTX A6000` (`sm_86`, 84 SMs, 48 GB GDDR6/card, un-nerfed `154.1 TFLOPS` BF16→FP32 / `308.6 TOPS` INT8, PCIe Gen4 x16 & `NV4` NVLink 3.0 `112.5 GB/s`) against clean upstream `llama.cpp` `3a4d304` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86`). Dynamic 48/96 GiB VRAM policies (auto `TP=1` VRAM PLE, VRAM `token_embd`, auto `chunk=2048` MoE / `1024` dense, `4` GPU `PrefixSlot`s), `ink2_w8a16_hmma_bf16_128x128` + bit-exact `NVFP4→BF16` HMMA MoE (`+73%` Inkling `pp4096`), header-cached 2-stage `IMMA.16832`, single-buffered `cp.async.cg` `qsc_moe_w13_nvfp4_hmma`, single-wave `3 CTAs/SM` `q4_gdn_chunk16_tc`, NVLink-first device pairing + 3-way `DirectPush`/`PeerDmaBf16`/`PeerDmaFp8` auto-selection, and dense PCIe Copy-Engine DMA overlap run out of the box with zero env flags. See [`docs/superpowers/specs/2026-12-09-rtx-a6000-sm86-benchmarks.md`](docs/superpowers/specs/2026-12-09-rtx-a6000-sm86-benchmarks.md) and [`recipes/*/*-rtx-a6000.md`](recipes/flint-v1.1/flint-v1.1-rtx-a6000.md).
@@ -521,6 +542,30 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 | **`c = 32`** | **144.2 tok/s** | 141.0 tok/s | **4.8 tok/s** | 2.04 s |
 | **`c = 48`** | **190.6 – 203.9 tok/s** | **187.6 – 203.9 tok/s** | **4.4 tok/s** | 2.95 s |
 | **`c = 64`** *(53 active + 11 queued)* | **171.0 tok/s** | 168.4 tok/s | **5.0 tok/s** | 24.6 s *(wave 2)* |
+
+### Speech to text on AMD RDNA 3.5 (Vulkan)
+
+`lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full and NVIDIA Nemotron 3.5 ASR Streaming 0.6B on Linux with RADV, Wave32 and 16×16×16 FP16 cooperative matrices with FP32 accumulation. Tested on Radeon 890M (`gfx1150`); Strix Halo (`gfx1151`) uses the same path but was not benchmarked. This is file transcription, not a live microphone or HTTP streaming API.
+
+**ASR weight cache:** On first load, the CLI and benchmark tools write `.lunatic-<model>-<quantization>.asrc` inside the checkpoint directory. Subsequent launches memory-map the packed matrices and skip requantization. The first load includes the cost of writing the cache. Each quantization uses a separate file; keep the original safetensors. Changes to checkpoint shard metadata, the index, configuration, or packing layout invalidate cached data. Checksums detect damaged matrices. Read-only directories still work without writing a cache. Set `LUNATIC_ASR_CACHE=0` to bypass both reads and writes, or remove `.asrc` files to reclaim disk space. No audio or transcripts are stored in these files.
+
+```bash
+cargo build --release --bin lunatic-local --bin perf_cohere_asr --bin perf_nemotron_asr
+# Download a checkpoint with the Hugging Face CLI. Keep each model in its own directory.
+hf download CohereLabs/cohere-transcribe-2.0-nano config.json tokenizer.json model.safetensors \
+  --local-dir models/cohere-transcribe-2.0-nano
+./target/release/lunatic-local transcribe models/cohere-transcribe-2.0-nano audio.wav --lang en --quant q8_0
+```
+
+Other checkpoint IDs: `CohereLabs/cohere-transcribe-2.0` and `nvidia/nemotron-3.5-asr-streaming-0.6b`. Include `processor_config.json` for Nemotron language prompts. Weights are quantized at load time, not converted to GGUF. Run `lunatic-local transcribe --help` for options.
+
+Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wav` from Cohere's test set, `--lang en --quant q4_1 --warmup 1 --runs 5` with `perf_cohere_asr` or `perf_nemotron_asr` (`--model <dir> --wav <file>`). Times include Mel extraction, encoder and decoder, excluding model loading. Cohere uses Wave32 WMMA bidirectional attention with FP16 probabilities and FP32 accumulation. Rounding can change greedy output, including punctuation.
+
+| Checkpoint | Time | Real-time factor (audio duration / time) |
+|---|---:|---:|
+| Cohere Transcribe 2.0 Nano | 206.85 ms | 124.1× |
+| Cohere Transcribe 2.0 Full | 460.09 ms | 55.8× |
+| Nemotron 3.5 ASR Streaming 0.6B | 222.97 ms | 115.2× |
 
 ### Flint v1.1 & Qwen4-35B-A3B on AMD RDNA 3.5 (`gfx1150` Live / `gfx1151` Strix Halo)
 
@@ -765,6 +810,15 @@ Measured live head-to-head on a 10-core Apple M4 (`MTLGPUFamilyApple9`, `96.4 GB
 | **HTTP `serve` Sampled Code (`T = 0.7`, 192 / 256 tok e2e)** | **`54.5` / `71.4 tok/s`** *(exact Leviathan rejection spec)* | `55.1 tok/s` | `mlx_lm.server`: `29.5 tok/s` |
 | **HTTP `serve` Code Edit / JSON `write_file` (`BurstEdit`)** | **`101.1–115.0 tok/s`** *(`108.9 tok/s` even w/ `--no-draft`!)* | `61.1 tok/s` *(+66–88%)* | `mlx_lm.server`: `32.9 tok/s` |
 | **HTTP `POST /v1/systemone` (3-Question Enterprise Ticket)** | **`1.50 s` cold -> `5.6–7.0 ms` warm** *(`HybridPrefixCache`)* | *(unsupported)* | *(unsupported)* |
+
+### Cohere Transcribe 2.0 (Nano 0.45B & Full 2.15B) & Nemotron 3.5 ASR on Apple Silicon (Metal 4) & NVIDIA RTX 3090 (CUDA)
+
+Native Metal 3 / Metal 4 (Apple Silicon) and native zero-`cuBLAS` CUDA (`sm_86` RTX 3090 + `sm_120a`) speech-to-text inference (`lunatic-local transcribe`, `perf_cohere_asr`, `perf_nemotron_asr`) loads official HuggingFace `model.safetensors` checkpoints directly with on-the-fly quantization (`bf16`, `f16`, `q8_0`, `q5_0`, `q4_1`, `q4_0`, or `<enc>:<dec>` mixes) and zero external runtime dependencies. See the [Apple Silicon Cohere recipe](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-apple-silicon.md), [RTX 3090 Cohere recipe](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-rtx3090.md), [Apple Silicon Nemotron recipe](recipes/nemotron-3.5-asr/nemotron-3.5-asr-apple-silicon.md), and [RTX 3090 Nemotron recipe](recipes/nemotron-3.5-asr/nemotron-3.5-asr-rtx3090.md).
+
+On a base **10-core Apple M4 (16 GB UMA, `96.4 GB/s`)**:
+- **Cohere Transcribe 2.0 Nano (0.45B):** up to **164.2× real-time** (`hybrid_q4`, 25.68 s EN in 156.4 ms) and **155.7× real-time** in **`q4_1`** using **438 MiB GPU** (10/10 exact vs PyTorch FP32 in `f16`/`q8_0`, 5.96% normalized WER/CER across 10 FLEURS clips in 9 languages in `q4_1`).
+- **Cohere Transcribe 2.0 Full (2.15B):** up to **43.9× real-time** (`hybrid_q4`, 25.68 s EN in 584.8 ms) and **42.0× real-time** in **`q4_1`** using **1.44 GiB GPU** (4.30% normalized WER/CER across 10 FLEURS clips in 9 languages, matching `q8_0`).
+- **NVIDIA Nemotron 3.5 ASR Streaming (0.6B):** up to **116.9× real-time** (`q8_0`, 25.68 s EN in 219.8 ms) and **113.5× real-time** in **`q4_1`** using **519.6 MiB GPU** (auto-detected by `lunatic-local transcribe`, see [Nemotron 3.5 ASR recipe](recipes/nemotron-3.5-asr/nemotron-3.5-asr-apple-silicon.md)). Includes verified Mamba-2 SSM Metal kernel & config foundation for `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`.
 
 ### Flint v1.1 on a 16 GiB M4 (experimental mixed precision)
 

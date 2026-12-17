@@ -362,23 +362,27 @@ impl DenseW {
     ) -> Result<(usize, Vec<u8>, u32, u32)> {
         match self.canon {
             Canonical::Q8 => {
-                // For M >= 2 on Apple Silicon, `one_row = false` caches both K=8192 Hyper-Connection
-                // activation vectors in 18 KiB threadgroup SRAM across 8 rows/WG (8x less activation traffic!).
-                let one_row = if cfg!(target_os = "macos") && m >= 2 && !qctx.exact {
-                    self.rows < 128 && self.k >= 2048
-                } else {
-                    self.rows <= 512 && self.k >= 2048
-                };
-                let p = pipe_q8_m_opt(gpu, m, one_row, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
+                // Keep `one_row = true` for `rows <= 512 && k >= 2048` across all `m`:
+                // `gemv_q8.metal` allocates zero activation SLM when `SPEC_1 != 0`, and
+                // 128..512 WGs saturate 40-core M4 Max far better than 16..64 WGs with K-tiling.
+                let one_row = self.rows <= 512 && self.k >= 2048;
+                let two_rows = cfg!(target_os = "macos") && !one_row && m >= 2 && self.rows >= 1024;
+                let p = pipe_q8_m_opt_rows(gpu, m, one_row, two_rows, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?;
                 let pc = PcQ8 { n_rows: self.rows, n_blocks: self.k / 32, mode: 0 };
-                let gx = if one_row { self.rows } else { self.rows.div_ceil(8) };
+                let gx = if one_row {
+                    self.rows
+                } else if two_rows {
+                    self.rows.div_ceil(16)
+                } else {
+                    self.rows.div_ceil(8)
+                };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
-                // Intel Vulkan HC up: each Q6_K row needs only eight lanes. Metal uses a separate shader.
-                let single_block = cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8
-                    && self.k == 256 && self.canon == Canonical::Q6K;
-                let p = if single_block {
+                let nb1_q6k = self.canon == Canonical::Q6K && self.k == 256;
+                let xe = nb1_q6k && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
+                let metal = nb1_q6k && cfg!(target_os = "macos");
+                let p = if xe {
                     gpu.new_pipe(
                         kernels::KQ_SPV,
                         &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
@@ -386,6 +390,8 @@ impl DenseW {
                         256,
                         &[(0, 7), (1, 192), (2, 18), (3, m), (4, 1), (5, 1)],
                     )?
+                } else if metal {
+                    pipe_kq_contig_m_spec(gpu, self.canon, m, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 } else if m == 1 {
                     let (fmt, cb, pb) = match self.canon {
                         Canonical::Q2K => (2, 64, 20),
@@ -405,7 +411,7 @@ impl DenseW {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
-                let gx = self.rows.div_ceil(if single_block { 32 } else { 8 });
+                let gx = self.rows.div_ceil(if xe { 32 } else if metal { 16 } else { 8 });
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Bf16 | Canonical::F16 if x_f32 != qctx.i_dummy => {

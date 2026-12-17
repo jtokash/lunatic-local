@@ -1475,6 +1475,8 @@ pub struct FlintMoeArgs {
     pub sw_ds: DPtr,
     pub exp_partials: DPtr,
     pub sh_down: DPtr,
+    pub sh_gate_w: DPtr,
+    pub sh_input: DPtr,
     pub h_or_bf16: DPtr,
     pub next_norm_w: DPtr,
     pub next_bf16: DPtr,
@@ -1488,7 +1490,7 @@ pub struct FlintMoeArgs {
     pub route_scale: f32,
     pub eps: f32,
 }
-const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 168);
+const _: () = assert!(std::mem::size_of::<FlintMoeArgs>() == 184);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1514,6 +1516,36 @@ pub struct Q4PleArgs {
     pub eps: f32,
 }
 const _: () = assert!(std::mem::size_of::<Q4PleArgs>() == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Q4PleDevGatherArgs {
+    pub multipliers: [u64; 8],
+    pub shard_ptrs: DPtr,            // const u64* [n_shards]
+    pub prefix_rows: DPtr,           // const u32* [n_shards]
+    pub tok_ids: DPtr,
+    pub d_prev: DPtr,
+    pub fp8_lut: DPtr,
+    pub out_bf16: DPtr,
+    pub d_accepted: DPtr,
+    pub head_offsets: [u32; 32],
+    pub head_vocab_sizes: [u32; 32],
+    pub m: i32,
+    pub n_shards: i32,
+    pub ngram_size: i32,
+    pub heads_per_ngram: i32,
+    pub n_heads: i32,
+    pub head_dim: i32,
+    pub eos_token_id: u32,
+    pub is_fp8: i32,
+}
+impl Default for Q4PleDevGatherArgs {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+const _: () = assert!(std::mem::size_of::<Q4PleDevGatherArgs>() == 408);
+impl_kargs!(Q4PleDevGatherArgs);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1721,8 +1753,10 @@ pub struct Q4Df2AttnArgs {
     pub win: i32,           // 2048
     pub rope_theta: f32,
     pub eps: f32,
+    pub causal: i32,
+    pub _pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<Q4Df2AttnArgs>() == 128);
+const _: () = assert!(std::mem::size_of::<Q4Df2AttnArgs>() == 136);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1748,8 +1782,11 @@ pub struct Q4Df2SelectArgs {
     pub top_k: i32,         // 16
     pub hidden: i32,        // 2048
     pub out_mult: f32,      // 1.0
+    pub valid_vocab: i32,   // valid token count when scoring a padded head
+    pub post_softcap: f32,  // 0 disables post-correction softcap
+    pub confidences: DPtr,  // optional f32 [B, steps]
 }
-const _: () = assert!(std::mem::size_of::<Q4Df2SelectArgs>() == 144);
+const _: () = assert!(std::mem::size_of::<Q4Df2SelectArgs>() == 160);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1801,3 +1838,42 @@ pub struct Q4MslotBindArgs {
     pub n_qsa: i32,
 }
 const _: () = assert!(std::mem::size_of::<Q4MslotBindArgs>() == 88);
+
+// ===================== Native Audio / ASR (`asr_*`) Kernel Argument Structs =====================
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsrGemmArgs {
+    pub w_codes: DPtr,   // weight codes (F16 / BF16 / Q8_0 / Q5_0 / Q4_1 / Q4_0)
+    pub w_params: DPtr,  // weight params (F16 scales / half2(d,m) / 6B [d,qh] / 0)
+    pub x_f16: DPtr,     // const __half* [n_tok, k] row-major
+    pub out_f16: DPtr,   // __half* [n_tok, m_rows] row-major
+    pub m_rows: i32,     // output feature dim (rows of W)
+    pub n_tok: i32,      // sequence length / pixel count (rows of X)
+    pub k: i32,          // inner dim (multiple of 32)
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<AsrGemmArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsrOpArgs {
+    pub b0: DPtr,
+    pub b1: DPtr,
+    pub b2: DPtr,
+    pub b3: DPtr,
+    pub b4: DPtr,
+    pub b5: DPtr,
+    pub b6: DPtr,
+    pub a0: u32,
+    pub a1: u32,
+    pub a2: u32,
+    pub a3: u32,
+    pub a4: u32,
+    pub a5: u32,
+    pub f0: f32,
+    pub f1: f32,
+}
+const _: () = assert!(std::mem::size_of::<AsrOpArgs>() == 88);
+
+impl_kargs!(AsrGemmArgs, AsrOpArgs);

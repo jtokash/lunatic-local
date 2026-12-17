@@ -1,5 +1,7 @@
 //! The `lunatic-local` binary's library half, so the budget maths and CLI parser are testable.
 
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+pub mod asr;
 pub mod budget;
 
 pub fn version_string() -> String {
@@ -26,6 +28,7 @@ pub enum HelpTopic {
     Serve,
     Info,
     Bench,
+    Transcribe,
     Sidecar,
 }
 
@@ -34,6 +37,7 @@ fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
         "serve" => Some(HelpTopic::Serve),
         "info" => Some(HelpTopic::Info),
         "bench" => Some(HelpTopic::Bench),
+        "transcribe" => Some(HelpTopic::Transcribe),
         "sidecar" => Some(HelpTopic::Sidecar),
         _ => None,
     }
@@ -68,6 +72,7 @@ COMMANDS:
   info <model.gguf>               Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
+  transcribe <model_dir> <wav>    Speech to text with Cohere or Nemotron ASR (CUDA / RDNA Vulkan / Metal)
   help [command]                  Show general help or detailed help for a specific command
 
 GLOBAL OPTIONS:
@@ -80,7 +85,7 @@ KEY `serve` OPTIONS:
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
-  --draft <DRAFT.gguf>            Speculative draft GGUF (DSpark / MTP drafter)
+  --draft <PATH>                  Draft GGUF or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
@@ -115,6 +120,7 @@ EXAMPLES:
 
   # Serve Inkling-2-Mini on NVIDIA CUDA (1x RTX 5090/3090 or 2x RTX 3090 PCIe TP=2)
   lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
+  lunatic-local serve /path/to/Inkling-2-Mini --draft /path/to/Inkling-2-Mini-DFlash2 --slots 1
   lunatic-local serve /path/to/Inkling-2-Mini --tp 2 --devices 0,1 --port 8080 --ctx 32768
 
 See `AGENTS.md` (included in release archives) for complete HTTP JSON schemas and automation patterns.
@@ -140,7 +146,7 @@ OPTIONS:
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
-  --draft <PATH>                  Path to speculative draft `.gguf` (e.g. DSpark GGUF)
+  --draft <PATH>                  Draft GGUF or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
@@ -195,6 +201,24 @@ DESCRIPTION:
 
 OPTIONS:
   --align <BYTES>                 Stream alignment in bytes [default: 16384 on macOS, 4096 on Linux]
+"
+        ),
+        HelpTopic::Transcribe => format!(
+            "{ver} — transcribe WAV audio using a local Hugging Face checkpoint
+
+USAGE:
+  lunatic-local transcribe <model_dir> <audio.wav> [OPTIONS]
+
+MODELS:
+  Cohere Transcribe 2.0 Nano / Full or NVIDIA Nemotron 3.5 ASR Streaming 0.6B
+  Requires NVIDIA CUDA, AMD RDNA 3/3.5 WMMA or Apple Silicon Metal.
+
+OPTIONS:
+  --device <N>        Select a CUDA device
+  --lang <code>       Language hint, e.g. en or de
+  --quant <format>    q4_1 (default), q4_0, q5_0, q8_0, f16, bf16
+  --mode <mode>       Cohere: verbatim (default) or clean
+  --max-tokens <N>    Cohere: maximum generated tokens per chunk (default 448)
 "
         ),
         HelpTopic::Bench => format!(
@@ -317,6 +341,7 @@ mod tests {
         assert_eq!(detect_help_topic(&v(&["help", "serve"])), Some(HelpTopic::Serve));
         assert_eq!(detect_help_topic(&v(&["info", "--help"])), Some(HelpTopic::Info));
         assert_eq!(detect_help_topic(&v(&["bench", "--help"])), Some(HelpTopic::Bench));
+        assert_eq!(detect_help_topic(&v(&["transcribe", "--help"])), Some(HelpTopic::Transcribe));
         assert_eq!(detect_help_topic(&v(&["sidecar", "build", "--help"])), Some(HelpTopic::Sidecar));
         assert_eq!(detect_help_topic(&v(&["serve", "m.gguf", "--port", "8080"])), None);
 
