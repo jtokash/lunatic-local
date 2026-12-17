@@ -25,3 +25,4 @@ cudarc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+tokenizer = { path = "../tokenizer" }

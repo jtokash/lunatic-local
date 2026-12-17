@@ -4,6 +4,7 @@ include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 
 pub mod config;
 pub mod host;
+pub mod nemochonk_config;
 pub mod qwen4_config;
 pub mod safetensors;
 pub mod toy_ckpt;
@@ -16,6 +17,8 @@ pub mod engine;
 pub mod flint;
 #[cfg(feature = "cuda")]
 pub mod mtp;
+#[cfg(feature = "cuda")]
+pub mod nemochonk_weights;
 #[cfg(feature = "cuda")]
 pub mod nemotron_asr;
 #[cfg(feature = "cuda")]
