@@ -1,0 +1,977 @@
+//! Per-operator CUDA kernel parity tests for `NemoChonk` (`Mistral 5` / `ML5`) against CPU reference math.
+#![cfg(feature = "cuda")]
+
+use anyhow::Result;
+use cuda::nemochonk_config::{
+    cpu_clamped_relu2, cpu_gdp_h3_step_and_gated_norm, cpu_layernorm_bf16,
+    cpu_pack_dsa_indexer_key_row, cpu_pack_dsa_mqa_kv_row, cpu_rmsnorm_bf16,
+    cpu_sigmoid_bias_topk, cpu_silu, cpu_wide_write_read_rmsnorm, e4m3_to_f32,
+    f32_to_e4m3_rtne, mxfp4_e2m1_to_f32, ue8m0_to_f32, upward_pow2_scale_f32,
+};
+use cuda::params::{
+    NcClampRelu2Args, NcDsaIndexerScoreArgs, NcDsaKvWriteArgs, NcDsaMqaArgs, NcDsaTopkArgs,
+    NcEmbedWideArgs, NcGdpConvArgs, NcGdpRecurArgs, NcLayerNormArgs, NcMoeGroupBuildArgs,
+    NcMoeMxfp4Args, NcMoeReduceNormArgs, NcMoeRouterArgs, NcWideResArgs,
+};
+use cuda::runtime::{
+    init, kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream,
+};
+use half::bf16;
+
+struct GpuHandle {
+    ctx: Context,
+    stream: Stream,
+    kernels: Kernels,
+}
+
+fn maybe_gpu() -> Option<GpuHandle> {
+    let req = std::env::var("LUNATIC_REQUIRE_GPU").ok().as_deref() == Some("1");
+    if let Err(e) = init() {
+        if req {
+            panic!("CUDA required: {e}");
+        }
+        return None;
+    }
+    let dev = match Device::get(0) {
+        Ok(d) => d,
+        Err(e) => {
+            if req {
+                panic!("Device(0) required: {e}");
+            }
+            return None;
+        }
+    };
+    let sm = Sm::from_cc(dev.compute_capability().unwrap());
+    let ctx = Context::primary(&dev).unwrap();
+    let stream = Stream::new(&ctx, 0).unwrap();
+    let kernels = Kernels::load_auto(&ctx, sm).unwrap();
+    Some(GpuHandle { ctx, stream, kernels })
+}
+
+fn bf16_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut b = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        b.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+    }
+    b
+}
+
+fn read_bf16_as_f32(buf: &DeviceBuffer, count: usize) -> Result<Vec<f32>> {
+    let mut raw = vec![0u8; count * 2];
+    buf.read(0, &mut raw)?;
+    Ok(raw
+        .chunks_exact(2)
+        .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+        .collect())
+}
+
+fn read_f32(buf: &DeviceBuffer, count: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; count];
+    buf.read(0, bytemuck::cast_slice_mut(&mut out))?;
+    Ok(out)
+}
+
+fn read_i32(buf: &DeviceBuffer, count: usize) -> Result<Vec<i32>> {
+    let mut out = vec![0i32; count];
+    buf.read(0, bytemuck::cast_slice_mut(&mut out))?;
+    Ok(out)
+}
+
+#[test]
+fn nemochonk_ops_cubin_is_embedded_for_each_build_target() -> Result<()> {
+    let expected = [
+        "nc_embed_init_wide",
+        "nc_wide_write_read_rmsnorm",
+        "nc_clamped_relu2_bf16",
+        "nc_layernorm_bf16",
+        "nc_mtp_fuse_norm_cat",
+        "nc_plain_add_rmsnorm",
+        "nc_gdp_causal_conv1d",
+        "nc_gdp_h3_recur",
+        "nc_dsa_kv_indexer_write",
+        "nc_dsa_indexer_scores",
+        "nc_dsa_topk_select",
+        "nc_dsa_sparse_mqa",
+        "nc_moe_router_topk",
+        "nc_moe_mxfp4_decode",
+        "nc_moe_build_expert_tiles",
+        "nc_moe_mxfp4_grouped_tc",
+        "nc_moe_reduce_rmsnorm",
+    ];
+    for (arch, table) in cuda::CUBIN_TABLES {
+        let (_, elf) = table
+            .iter()
+            .find(|(n, _)| *n == "nemochonk_ops")
+            .unwrap_or_else(|| panic!("missing nemochonk_ops cubin for {arch}"));
+        let syms = kernel_names_from_elf(elf)?;
+        for want in expected {
+            assert!(
+                syms.iter().any(|s| s == want),
+                "missing kernel {want} in nemochonk_ops for {arch}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_residual_write_dual_read_rmsnorm_matches_cpu() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()) };
+    let m = 3usize;
+    let dim = 64usize;
+    let n_res = 3usize;
+
+    let vocab = 16usize;
+    let emb_f32: Vec<f32> = (0..vocab * dim).map(|i| ((i as f32) * 0.037).sin() * 0.5).collect();
+    let toks = [2i32, 7, 11];
+    let d_emb = DeviceBuffer::alloc(&h.ctx, vocab * dim * 2)?;
+    d_emb.write(0, &bf16_bytes(&emb_f32))?;
+    let d_toks = DeviceBuffer::alloc(&h.ctx, toks.len() * 4)?;
+    d_toks.write(0, bytemuck::cast_slice(&toks))?;
+    let d_streams = DeviceBuffer::alloc(&h.ctx, m * n_res * dim * 2)?;
+
+    let mut emb_args = NcEmbedWideArgs {
+        tokens: d_toks.ptr(),
+        embed_w: d_emb.ptr(),
+        streams_out: d_streams.ptr(),
+        num_tokens: m as i32,
+        dim: dim as i32,
+        num_residuals: n_res as i32,
+        vocab_size: vocab as i32,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_embed_init_wide",
+            &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &h.stream),
+            &mut emb_args,
+        )?;
+    }
+
+    let mut cpu_streams = Vec::with_capacity(m * n_res * dim);
+    for &tid in &toks {
+        let row = &emb_f32[(tid as usize) * dim..(tid as usize + 1) * dim];
+        for _ in 0..n_res {
+            for &v in row {
+                cpu_streams.push(bf16::from_f32(v));
+            }
+        }
+    }
+
+    let upd_f: Vec<f32> = (0..m * dim).map(|i| ((i as f32) * 0.11).cos() * 0.4).collect();
+    let ext_f: Vec<f32> = (0..m * dim).map(|i| ((i as f32) * 0.07).sin() * 0.3).collect();
+    let wl_f = [0.2f32, -0.4, 0.7];
+    let rl_f = [-0.3f32, 0.5, 0.1];
+    let rd1_f = [0.4f32, -0.1, 0.2];
+    let rd2_f = [-0.5f32, 0.8, -0.2];
+    let nw1_f: Vec<f32> = (0..dim).map(|i| 0.8 + (i as f32) * 0.005).collect();
+    let nw2_f: Vec<f32> = (0..dim).map(|i| 1.1 - (i as f32) * 0.004).collect();
+
+    let alloc_bf16 = |v: &[f32]| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::alloc(&h.ctx, v.len() * 2)?;
+        b.write(0, &bf16_bytes(v))?;
+        Ok(b)
+    };
+    let d_upd = alloc_bf16(&upd_f)?;
+    let d_ext = alloc_bf16(&ext_f)?;
+    let d_wl = alloc_bf16(&wl_f)?;
+    let d_rl = alloc_bf16(&rl_f)?;
+    let d_rd1 = alloc_bf16(&rd1_f)?;
+    let d_rd2 = alloc_bf16(&rd2_f)?;
+    let d_nw1 = alloc_bf16(&nw1_f)?;
+    let d_nw2 = alloc_bf16(&nw2_f)?;
+    let d_out1 = DeviceBuffer::alloc(&h.ctx, m * dim * 2)?;
+    let d_out2 = DeviceBuffer::alloc(&h.ctx, m * dim * 2)?;
+
+    let mut wargs = NcWideResArgs {
+        streams: d_streams.ptr(),
+        update: d_upd.ptr(),
+        extra_update: d_ext.ptr(),
+        write_logit: d_wl.ptr(),
+        retention_logit: d_rl.ptr(),
+        read_logit1: d_rd1.ptr(),
+        norm_w1: d_nw1.ptr(),
+        out1: d_out1.ptr(),
+        read_logit2: d_rd2.ptr(),
+        norm_w2: d_nw2.ptr(),
+        out2: d_out2.ptr(),
+        num_tokens: m as i32,
+        dim: dim as i32,
+        num_residuals: n_res as i32,
+        max_forget: 0.1,
+        eps: 1e-5,
+        _pad: 0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_wide_write_read_rmsnorm",
+            &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut wargs,
+        )?;
+    }
+    h.stream.synchronize()?;
+
+    let to_bf16 = |v: &[f32]| -> Vec<bf16> { v.iter().map(|&x| bf16::from_f32(x)).collect() };
+    let cpu_out1 = cpu_wide_write_read_rmsnorm(
+        &mut cpu_streams,
+        Some(&to_bf16(&upd_f)),
+        Some(&to_bf16(&ext_f)),
+        Some(&to_bf16(&wl_f)),
+        Some(&to_bf16(&rl_f)),
+        0.1,
+        &to_bf16(&rd1_f),
+        &to_bf16(&nw1_f),
+        1e-5,
+        m,
+        dim,
+    );
+    let cpu_out2 = cpu_wide_write_read_rmsnorm(
+        &mut cpu_streams,
+        None,
+        None,
+        None,
+        None,
+        0.1,
+        &to_bf16(&rd2_f),
+        &to_bf16(&nw2_f),
+        1e-5,
+        m,
+        dim,
+    );
+
+    let gpu_out1 = read_bf16_as_f32(&d_out1, m * dim)?;
+    let gpu_out2 = read_bf16_as_f32(&d_out2, m * dim)?;
+    for i in 0..m * dim {
+        assert!(
+            (gpu_out1[i] - cpu_out1[i].to_f32()).abs() <= 2e-2,
+            "out1[{i}] gpu={} cpu={}",
+            gpu_out1[i],
+            cpu_out1[i].to_f32()
+        );
+        assert!(
+            (gpu_out2[i] - cpu_out2[i].to_f32()).abs() <= 2e-2,
+            "out2[{i}] gpu={} cpu={}",
+            gpu_out2[i],
+            cpu_out2[i].to_f32()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn clamped_relu2_and_layernorm_match_cpu() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()) };
+    let xs: Vec<f32> = (-64..64).map(|i| (i as f32) * 0.5).collect();
+    let d_in = DeviceBuffer::alloc(&h.ctx, xs.len() * 2)?;
+    d_in.write(0, &bf16_bytes(&xs))?;
+    let d_out = DeviceBuffer::alloc(&h.ctx, xs.len() * 2)?;
+
+    let mut cargs = NcClampRelu2Args {
+        inp: d_in.ptr(),
+        out: d_out.ptr(),
+        n_elems: xs.len() as i32,
+        clamp_scale: 16.0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_clamped_relu2_bf16",
+            &LaunchConfig::new([1, 1, 1], [256, 1, 1], &h.stream),
+            &mut cargs,
+        )?;
+    }
+    h.stream.synchronize()?;
+    let got = read_bf16_as_f32(&d_out, xs.len())?;
+    for (i, &x) in xs.iter().enumerate() {
+        let want = cpu_clamped_relu2(bf16::from_f32(x).to_f32(), 16.0);
+        assert!((got[i] - want).abs() <= 2.0, "idx {i} x={x}: got={} want={want}", got[i]);
+    }
+
+    let rows = 2usize;
+    let dim = 64usize;
+    let w: Vec<f32> = (0..dim).map(|i| 0.5 + (i as f32) * 0.01).collect();
+    let b: Vec<f32> = (0..dim).map(|i| -0.2 + (i as f32) * 0.005).collect();
+    let d_w = DeviceBuffer::alloc(&h.ctx, dim * 2)?;
+    let d_b = DeviceBuffer::alloc(&h.ctx, dim * 2)?;
+    d_w.write(0, &bf16_bytes(&w))?;
+    d_b.write(0, &bf16_bytes(&b))?;
+    let d_ln = DeviceBuffer::alloc(&h.ctx, rows * dim * 2)?;
+    let mut largs = NcLayerNormArgs {
+        inp: d_in.ptr(),
+        weight: d_w.ptr(),
+        bias: d_b.ptr(),
+        out: d_ln.ptr(),
+        rows: rows as i32,
+        dim: dim as i32,
+        eps: 1e-6,
+        _pad: 0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_layernorm_bf16",
+            &LaunchConfig::new([rows as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut largs,
+        )?;
+    }
+    h.stream.synchronize()?;
+    let got_ln = read_bf16_as_f32(&d_ln, rows * dim)?;
+    let want_ln = cpu_layernorm_bf16(
+        &xs.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>(),
+        &w.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>(),
+        &b.iter().map(|&v| bf16::from_f32(v)).collect::<Vec<_>>(),
+        1e-6,
+    );
+    for i in 0..rows * dim {
+        assert!((got_ln[i] - want_ln[i].to_f32()).abs() <= 2e-2);
+    }
+    Ok(())
+}
+
+#[test]
+fn gdp_conv1d_and_h3_recurrence_multi_step_match_cpu() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()) };
+    let m = 5usize;
+    let n_heads = 2usize;
+    let n_u = 3usize;
+    let k_dim = 128usize;
+    let v_dim = 64usize;
+    let q_dim = n_heads * k_dim;
+    let k_tot = n_heads * n_u * k_dim;
+    let v_tot = n_heads * n_u * v_dim;
+    let o_dim = n_heads * v_dim;
+    let conv_dim = q_dim + k_tot + v_tot;
+    let proj_stride = conv_dim + o_dim + n_heads + n_heads * n_u;
+
+    let proj_f: Vec<f32> = (0..m * proj_stride)
+        .map(|i| ((i as f32) * 0.019).sin() * 0.5)
+        .collect();
+    let conv_w_f: Vec<f32> = (0..conv_dim * 4)
+        .map(|i| ((i as f32) * 0.031).cos() * 0.3)
+        .collect();
+    let a_log_f = [-0.2f32, 0.3];
+    let dt_bias_f = [0.1f32, -0.1];
+    let o_norm_f: Vec<f32> = (0..o_dim).map(|i| 0.7 + (i as f32) * 0.003).collect();
+
+    let alloc_bf16 = |v: &[f32]| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::alloc(&h.ctx, v.len() * 2)?;
+        b.write(0, &bf16_bytes(v))?;
+        Ok(b)
+    };
+    let d_proj = alloc_bf16(&proj_f)?;
+    let d_cw = alloc_bf16(&conv_w_f)?;
+    let d_cstate = DeviceBuffer::alloc(&h.ctx, conv_dim * 3 * 2)?;
+    d_cstate.zero()?;
+    let d_qkv_act = DeviceBuffer::alloc(&h.ctx, m * conv_dim * 2)?;
+    let d_gstate = DeviceBuffer::alloc(&h.ctx, n_heads * v_dim * k_dim * 4)?;
+    d_gstate.zero()?;
+    let d_alog = alloc_bf16(&a_log_f)?;
+    let d_dtb = alloc_bf16(&dt_bias_f)?;
+    let d_onw = alloc_bf16(&o_norm_f)?;
+    let d_out = DeviceBuffer::alloc(&h.ctx, m * o_dim * 2)?;
+
+    for &(off_t, len_t) in &[(0usize, 3usize), (3, 1), (4, 1)] {
+        let proj_ptr = d_proj.ptr() + (off_t * proj_stride * 2) as u64;
+        let out_ptr = d_out.ptr() + (off_t * o_dim * 2) as u64;
+        let mut c_args = NcGdpConvArgs {
+            proj_all: proj_ptr,
+            conv_w: d_cw.ptr(),
+            conv_state: d_cstate.ptr(),
+            qkv_out: d_qkv_act.ptr(),
+            num_tokens: len_t as i32,
+            conv_dim: conv_dim as i32,
+            proj_stride: proj_stride as i32,
+            _pad: 0,
+        };
+        let grid_c = [(conv_dim as u32).div_ceil(256), 1, 1];
+        unsafe {
+            h.kernels.launch(
+                "nc_gdp_causal_conv1d",
+                &LaunchConfig::new(grid_c, [256, 1, 1], &h.stream),
+                &mut c_args,
+            )?;
+        }
+        let mut r_args = NcGdpRecurArgs {
+            qkv_conv: d_qkv_act.ptr(),
+            proj_all: proj_ptr,
+            a_log: d_alog.ptr(),
+            dt_bias: d_dtb.ptr(),
+            o_norm_w: d_onw.ptr(),
+            gdp_state: d_gstate.ptr(),
+            out: out_ptr,
+            num_tokens: len_t as i32,
+            n_heads: n_heads as i32,
+            proj_stride: proj_stride as i32,
+            eps: 1e-5,
+            _pad: 0,
+        };
+        unsafe {
+            h.kernels.launch(
+                "nc_gdp_h3_recur",
+                &LaunchConfig::new([n_heads as u32, 1, 1], [128, 1, 1], &h.stream),
+                &mut r_args,
+            )?;
+        }
+    }
+    h.stream.synchronize()?;
+
+    let proj_bf: Vec<f32> = proj_f.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+    let cw_bf: Vec<f32> = conv_w_f.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+    let mut qkv_cpu = vec![0.0f32; m * conv_dim];
+    for t in 0..m {
+        for c in 0..conv_dim {
+            let mut acc = 0.0f32;
+            for k in 0..4usize {
+                let st = (t + k) as isize - 3;
+                if st >= 0 {
+                    acc += proj_bf[(st as usize) * proj_stride + c] * cw_bf[c * 4 + k];
+                }
+            }
+            qkv_cpu[t * conv_dim + c] = bf16::from_f32(cpu_silu(acc)).to_f32();
+        }
+    }
+    let mut cpu_state = vec![0.0f32; n_heads * v_dim * k_dim];
+    let al_bf: Vec<f32> = a_log_f.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+    let dt_bf: Vec<f32> = dt_bias_f.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+    let on_bf: Vec<f32> = o_norm_f.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+    let mut want_all = Vec::with_capacity(m * o_dim);
+    for t in 0..m {
+        let q_s = &qkv_cpu[t * conv_dim..t * conv_dim + q_dim];
+        let k_s = &qkv_cpu[t * conv_dim + q_dim..t * conv_dim + q_dim + k_tot];
+        let v_s = &qkv_cpu[t * conv_dim + q_dim + k_tot..(t + 1) * conv_dim];
+        let base = t * proj_stride + conv_dim;
+        let gate_s = &proj_bf[base..base + o_dim];
+        let dec_s = &proj_bf[base + o_dim..base + o_dim + n_heads];
+        let beta_s = &proj_bf[base + o_dim + n_heads..base + o_dim + n_heads + n_heads * n_u];
+        let ot = cpu_gdp_h3_step_and_gated_norm(
+            &mut cpu_state,
+            q_s,
+            k_s,
+            v_s,
+            dec_s,
+            beta_s,
+            &al_bf,
+            &dt_bf,
+            gate_s,
+            &on_bf,
+            1e-5,
+            n_heads,
+            n_u,
+            k_dim,
+            v_dim,
+        );
+        for v in ot {
+            want_all.push(bf16::from_f32(v).to_f32());
+        }
+    }
+
+    let got_all = read_bf16_as_f32(&d_out, m * o_dim)?;
+    for i in 0..m * o_dim {
+        assert!(
+            (got_all[i] - want_all[i]).abs() <= 3e-2,
+            "gdp out[{i}] got={} want={}",
+            got_all[i],
+            want_all[i]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dsa_fp8_indexer_topk_and_fp8_ds_mla_sparse_mqa_match_cpu() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()) };
+    let seq = 24usize;
+    let topk = 8usize;
+    let n_heads = 2usize;
+    let hd = 256usize;
+    let dsa_h = 4usize;
+    let dsa_hd = 128usize;
+    let qkv_stride = (n_heads + 2) * hd;
+
+    let qkv_f: Vec<f32> = (0..seq * qkv_stride)
+        .map(|i| ((i as f32) * 0.023).sin() * 1.2)
+        .collect();
+    let iq_f: Vec<f32> = (0..seq * dsa_h * dsa_hd)
+        .map(|i| ((i as f32) * 0.041).cos() * 0.9)
+        .collect();
+    let ikw_f: Vec<f32> = (0..seq * (dsa_hd + dsa_h))
+        .map(|i| ((i as f32) * 0.053).sin() * 0.8)
+        .collect();
+    let kn_w: Vec<f32> = vec![1.0; dsa_hd];
+    let kn_b: Vec<f32> = vec![0.0; dsa_hd];
+
+    let alloc_bf16 = |v: &[f32]| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::alloc(&h.ctx, v.len() * 2)?;
+        b.write(0, &bf16_bytes(v))?;
+        Ok(b)
+    };
+    let d_qkv = alloc_bf16(&qkv_f)?;
+    let d_iq = alloc_bf16(&iq_f)?;
+    let d_ikw = alloc_bf16(&ikw_f)?;
+    let d_knw = alloc_bf16(&kn_w)?;
+    let d_knb = alloc_bf16(&kn_b)?;
+
+    let d_kv_cache = DeviceBuffer::alloc(&h.ctx, seq * 528)?;
+    let d_idx_cache = DeviceBuffer::alloc(&h.ctx, seq * 132)?;
+    let d_iq_fp8 = DeviceBuffer::alloc(&h.ctx, seq * dsa_h * dsa_hd)?;
+    let d_iw_scaled = DeviceBuffer::alloc(&h.ctx, seq * dsa_h * 4)?;
+    let d_scores = DeviceBuffer::alloc(&h.ctx, seq * seq * 4)?;
+    let d_topk = DeviceBuffer::alloc(&h.ctx, seq * topk * 4)?;
+    let d_out = DeviceBuffer::alloc(&h.ctx, seq * n_heads * hd * 2)?;
+
+    let mut w_args = NcDsaKvWriteArgs {
+        qkv: d_qkv.ptr(),
+        iq_bf16: d_iq.ptr(),
+        ik_weights_bf16: d_ikw.ptr(),
+        k_norm_w: d_knw.ptr(),
+        k_norm_b: d_knb.ptr(),
+        kv_cache: d_kv_cache.ptr(),
+        idx_cache: d_idx_cache.ptr(),
+        iq_fp8_out: d_iq_fp8.ptr(),
+        iw_scaled_out: d_iw_scaled.ptr(),
+        pos_ptr: 0,
+        base_pos: 0,
+        num_tokens: seq as i32,
+        n_heads: n_heads as i32,
+        head_dim: hd as i32,
+        dsa_n_heads: dsa_h as i32,
+        dsa_head_dim: dsa_hd as i32,
+        fp8_kv_cache: 1,
+        eps: 1e-6,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_kv_indexer_write",
+            &LaunchConfig::new([seq as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut w_args,
+        )?;
+    }
+
+    let mut s_args = NcDsaIndexerScoreArgs {
+        iq_fp8: d_iq_fp8.ptr(),
+        iw_scaled: d_iw_scaled.ptr(),
+        idx_cache: d_idx_cache.ptr(),
+        scores_out: d_scores.ptr(),
+        pos_ptr: 0,
+        base_pos: 0,
+        num_tokens: seq as i32,
+        max_seq_kv: seq as i32,
+        dsa_n_heads: dsa_h as i32,
+        dsa_head_dim: dsa_hd as i32,
+        _pad: 0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_indexer_scores",
+            &LaunchConfig::new([(seq as u32).div_ceil(128), seq as u32, 1], [128, 1, 1], &h.stream),
+            &mut s_args,
+        )?;
+    }
+
+    let mut t_args = NcDsaTopkArgs {
+        scores: d_scores.ptr(),
+        topk_out: d_topk.ptr(),
+        pos_ptr: 0,
+        base_pos: 0,
+        num_tokens: seq as i32,
+        score_stride: seq as i32,
+        topk: topk as i32,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_topk_select",
+            &LaunchConfig::new([seq as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut t_args,
+        )?;
+    }
+
+    let mut m_args = NcDsaMqaArgs {
+        qkv: d_qkv.ptr(),
+        kv_cache: d_kv_cache.ptr(),
+        topk_indices: d_topk.ptr(),
+        attn_out: d_out.ptr(),
+        pos_ptr: 0,
+        base_pos: 0,
+        num_tokens: seq as i32,
+        n_heads: n_heads as i32,
+        head_dim: hd as i32,
+        qkv_stride: qkv_stride as i32,
+        topk: topk as i32,
+        fp8_kv_cache: 1,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_sparse_mqa",
+            &LaunchConfig::new([n_heads as u32, seq as u32, 1], [128, 1, 1], &h.stream),
+            &mut m_args,
+        )?;
+    }
+    h.stream.synchronize()?;
+
+    let qkv_bf: Vec<f32> = qkv_f.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+    let iq_bf: Vec<f32> = iq_f.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+    let ikw_bf16: Vec<bf16> = ikw_f.iter().map(|&v| bf16::from_f32(v)).collect();
+
+    let mut idx_rows = Vec::with_capacity(seq);
+    let mut deq_k = Vec::with_capacity(seq);
+    let mut deq_v = Vec::with_capacity(seq);
+    let kn_wb: Vec<bf16> = kn_w.iter().map(|&v| bf16::from_f32(v)).collect();
+    let kn_bb: Vec<bf16> = kn_b.iter().map(|&v| bf16::from_f32(v)).collect();
+    for t in 0..seq {
+        let ik_slice = &ikw_bf16[t * (dsa_hd + dsa_h)..t * (dsa_hd + dsa_h) + dsa_hd];
+        let ik_n = cpu_layernorm_bf16(ik_slice, &kn_wb, &kn_bb, 1e-6);
+        let ik_f: Vec<f32> = ik_n.iter().map(|x| x.to_f32()).collect();
+        idx_rows.push(cpu_pack_dsa_indexer_key_row(&ik_f));
+
+        let k_s = &qkv_bf[t * qkv_stride + n_heads * hd..t * qkv_stride + (n_heads + 1) * hd];
+        let v_s = &qkv_bf[t * qkv_stride + (n_heads + 1) * hd..(t + 1) * qkv_stride];
+        let row = cpu_pack_dsa_mqa_kv_row(k_s, v_s);
+        let mut dk = vec![0.0f32; hd];
+        let mut dv = vec![0.0f32; hd];
+        for g in 0..2 {
+            let sk = f32::from_le_bytes(row[512 + g * 4..512 + g * 4 + 4].try_into().unwrap());
+            let sv = f32::from_le_bytes(row[512 + (2 + g) * 4..512 + (2 + g) * 4 + 4].try_into().unwrap());
+            for i in 0..128 {
+                dk[g * 128 + i] = e4m3_to_f32(row[g * 128 + i]) * sk;
+                dv[g * 128 + i] = e4m3_to_f32(row[256 + g * 128 + i]) * sv;
+            }
+        }
+        deq_k.push(dk);
+        deq_v.push(dv);
+    }
+
+    let weights_scale = ((dsa_hd * dsa_h) as f32).sqrt().recip();
+    let sm_scale = (hd as f32).sqrt().recip();
+    let got_out = read_bf16_as_f32(&d_out, seq * n_heads * hd)?;
+    for t in 0..seq {
+        let mut q_fp8 = vec![0.0f32; dsa_h * dsa_hd];
+        let mut ws = vec![0.0f32; dsa_h];
+        for hh in 0..dsa_h {
+            let qh = &iq_bf[(t * dsa_h + hh) * dsa_hd..(t * dsa_h + hh + 1) * dsa_hd];
+            let amax = qh.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let (qs, qinv, _) = upward_pow2_scale_f32(amax, 1e-10, 448.0);
+            for i in 0..dsa_hd {
+                q_fp8[hh * dsa_hd + i] = e4m3_to_f32(f32_to_e4m3_rtne((qh[i] * qinv).clamp(-448.0, 448.0)));
+            }
+            ws[hh] = ikw_bf16[t * (dsa_hd + dsa_h) + dsa_hd + hh].to_f32() * qs * weights_scale;
+        }
+        let mut scored: Vec<(usize, f32)> = (0..=t)
+            .map(|s| {
+                let kr = &idx_rows[s];
+                let ks = f32::from_le_bytes(kr[128..132].try_into().unwrap());
+                let mut sum_h = 0.0f32;
+                for hh in 0..dsa_h {
+                    let mut dot = 0.0f32;
+                    for i in 0..dsa_hd {
+                        dot += q_fp8[hh * dsa_hd + i] * e4m3_to_f32(kr[i]);
+                    }
+                    sum_h += ws[hh] * dot.max(0.0);
+                }
+                (s, ks * sum_h)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(topk.min(t + 1));
+
+        for hh in 0..n_heads {
+            let qh = &qkv_bf[t * qkv_stride + hh * hd..t * qkv_stride + (hh + 1) * hd];
+            let logits: Vec<f32> = scored
+                .iter()
+                .map(|&(s, _)| {
+                    qh.iter()
+                        .zip(deq_k[s].iter())
+                        .map(|(&a, &b)| a * b)
+                        .sum::<f32>()
+                        * sm_scale
+                })
+                .collect();
+            let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = logits.iter().map(|&l| (l - max_l).exp()).collect();
+            let denom: f32 = exps.iter().sum::<f32>();
+            for d in 0..hd {
+                let mut acc = 0.0f32;
+                for (idx, &(s, _)) in scored.iter().enumerate() {
+                    acc += (exps[idx] / denom) * deq_v[s][d];
+                }
+                let want = bf16::from_f32(acc).to_f32();
+                let got = got_out[(t * n_heads + hh) * hd + d];
+                assert!(
+                    (got - want).abs() <= 2.5e-2,
+                    "t={t} h={hh} d={d} got={got} want={want}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn latent_mxfp4_moe_decode_and_grouped_prefill_match_cpu() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()) };
+    let e_cnt = 8usize;
+    let top_k = 2usize;
+    let lat = 64usize;
+    let hid = 64usize;
+    let routed_scale = 3.16f32;
+
+    let mut w1 = vec![0u8; e_cnt * hid * (lat / 2)];
+    let w1s = vec![124u8; e_cnt * hid * (lat / 32)];
+    let mut w2 = vec![0u8; e_cnt * lat * (hid / 2)];
+    let w2s = vec![124u8; e_cnt * lat * (hid / 32)];
+    for (i, b) in w1.iter_mut().enumerate() {
+        *b = ((i as u8).wrapping_mul(17) & 0x07) | ((((i as u8).wrapping_mul(31) & 0x07) | 0x08) << 4);
+    }
+    for (i, b) in w2.iter_mut().enumerate() {
+        *b = ((i as u8).wrapping_mul(13) & 0x0F) | (((i as u8).wrapping_mul(29) & 0x07) << 4);
+    }
+    let biases: Vec<f32> = (0..e_cnt).map(|e| (e as f32) * 0.02 - 0.05).collect();
+    let norm_w: Vec<f32> = (0..lat).map(|i| 0.9 + (i as f32) * 0.002).collect();
+
+    let d_w1 = DeviceBuffer::alloc(&h.ctx, w1.len())?;
+    d_w1.write(0, &w1)?;
+    let d_w1s = DeviceBuffer::alloc(&h.ctx, w1s.len())?;
+    d_w1s.write(0, &w1s)?;
+    let d_w2 = DeviceBuffer::alloc(&h.ctx, w2.len())?;
+    d_w2.write(0, &w2)?;
+    let d_w2s = DeviceBuffer::alloc(&h.ctx, w2s.len())?;
+    d_w2s.write(0, &w2s)?;
+    let d_bias = DeviceBuffer::alloc(&h.ctx, e_cnt * 4)?;
+    d_bias.write(0, bytemuck::cast_slice(&biases))?;
+    let d_nw = DeviceBuffer::alloc(&h.ctx, lat * 2)?;
+    d_nw.write(0, &bf16_bytes(&norm_w))?;
+
+    for &m in &[3usize, 20usize] {
+        let gd_f: Vec<f32> = (0..m * (e_cnt + lat))
+            .map(|i| ((i as f32) * 0.061).sin() * 0.8)
+            .collect();
+        let d_gd = DeviceBuffer::alloc(&h.ctx, gd_f.len() * 2)?;
+        d_gd.write(0, &bf16_bytes(&gd_f))?;
+        let d_z = DeviceBuffer::alloc(&h.ctx, m * lat * 4)?;
+        let d_ids = DeviceBuffer::alloc(&h.ctx, m * top_k * 4)?;
+        let d_wts = DeviceBuffer::alloc(&h.ctx, m * top_k * 4)?;
+        let d_inter = DeviceBuffer::alloc(&h.ctx, m * top_k * hid * 4)?;
+        let d_part = DeviceBuffer::alloc(&h.ctx, m * top_k * lat * 4)?;
+        let d_out = DeviceBuffer::alloc(&h.ctx, m * lat * 2)?;
+
+        let mut r_args = NcMoeRouterArgs {
+            gate_and_down: d_gd.ptr(),
+            router_biases: d_bias.ptr(),
+            z_out: d_z.ptr(),
+            top_ids: d_ids.ptr(),
+            top_weights: d_wts.ptr(),
+            num_tokens: m as i32,
+            num_experts: e_cnt as i32,
+            latent_dim: lat as i32,
+            top_k: top_k as i32,
+            routed_scale,
+            _pad: 0,
+        };
+        unsafe {
+            h.kernels.launch(
+                "nc_moe_router_topk",
+                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &h.stream),
+                &mut r_args,
+            )?;
+        }
+
+        if m <= 8 {
+            let mut m1 = NcMoeMxfp4Args {
+                inp_f32: d_z.ptr(),
+                weights_u8: d_w1.ptr(),
+                scales_u8: d_w1s.ptr(),
+                top_ids: d_ids.ptr(),
+                sorted_pairs: 0,
+                expert_offsets: 0,
+                tile_map: 0,
+                num_tiles_ptr: 0,
+                out_f32: d_inter.ptr(),
+                num_tokens: m as i32,
+                top_k: top_k as i32,
+                out_dim: hid as i32,
+                in_dim: lat as i32,
+                is_w1: 1,
+                clamp_scale: 16.0,
+            };
+            unsafe {
+                h.kernels.launch(
+                    "nc_moe_mxfp4_decode",
+                    &LaunchConfig::new([(hid as u32).div_ceil(16), (m * top_k) as u32, 1], [128, 1, 1], &h.stream),
+                    &mut m1,
+                )?;
+            }
+            let mut m2 = NcMoeMxfp4Args {
+                inp_f32: d_inter.ptr(),
+                weights_u8: d_w2.ptr(),
+                scales_u8: d_w2s.ptr(),
+                top_ids: d_ids.ptr(),
+                sorted_pairs: 0,
+                expert_offsets: 0,
+                tile_map: 0,
+                num_tiles_ptr: 0,
+                out_f32: d_part.ptr(),
+                num_tokens: m as i32,
+                top_k: top_k as i32,
+                out_dim: lat as i32,
+                in_dim: hid as i32,
+                is_w1: 0,
+                clamp_scale: 16.0,
+            };
+            unsafe {
+                h.kernels.launch(
+                    "nc_moe_mxfp4_decode",
+                    &LaunchConfig::new([(lat as u32).div_ceil(16), (m * top_k) as u32, 1], [128, 1, 1], &h.stream),
+                    &mut m2,
+                )?;
+            }
+        } else {
+            let max_tiles = m * top_k + e_cnt;
+            let d_offsets = DeviceBuffer::alloc(&h.ctx, (e_cnt + 1) * 4)?;
+            let d_sorted = DeviceBuffer::alloc(&h.ctx, m * top_k * 4)?;
+            let d_tiles = DeviceBuffer::alloc(&h.ctx, max_tiles * 8)?;
+            let d_ntiles = DeviceBuffer::alloc(&h.ctx, 4)?;
+            let mut gb = NcMoeGroupBuildArgs {
+                top_ids: d_ids.ptr(),
+                expert_offsets: d_offsets.ptr(),
+                sorted_pairs: d_sorted.ptr(),
+                tile_map: d_tiles.ptr(),
+                num_tiles_out: d_ntiles.ptr(),
+                total_pairs: (m * top_k) as i32,
+                num_experts: e_cnt as i32,
+            };
+            unsafe {
+                h.kernels.launch(
+                    "nc_moe_build_expert_tiles",
+                    &LaunchConfig::new([1, 1, 1], [256, 1, 1], &h.stream),
+                    &mut gb,
+                )?;
+            }
+            let mut m1 = NcMoeMxfp4Args {
+                inp_f32: d_z.ptr(),
+                weights_u8: d_w1.ptr(),
+                scales_u8: d_w1s.ptr(),
+                top_ids: d_ids.ptr(),
+                sorted_pairs: d_sorted.ptr(),
+                expert_offsets: d_offsets.ptr(),
+                tile_map: d_tiles.ptr(),
+                num_tiles_ptr: d_ntiles.ptr(),
+                out_f32: d_inter.ptr(),
+                num_tokens: m as i32,
+                top_k: top_k as i32,
+                out_dim: hid as i32,
+                in_dim: lat as i32,
+                is_w1: 1,
+                clamp_scale: 16.0,
+            };
+            unsafe {
+                h.kernels.launch(
+                    "nc_moe_mxfp4_grouped_tc",
+                    &LaunchConfig::new([(hid as u32).div_ceil(32), max_tiles as u32, 1], [128, 1, 1], &h.stream),
+                    &mut m1,
+                )?;
+            }
+            let mut m2 = NcMoeMxfp4Args {
+                inp_f32: d_inter.ptr(),
+                weights_u8: d_w2.ptr(),
+                scales_u8: d_w2s.ptr(),
+                top_ids: d_ids.ptr(),
+                sorted_pairs: d_sorted.ptr(),
+                expert_offsets: d_offsets.ptr(),
+                tile_map: d_tiles.ptr(),
+                num_tiles_ptr: d_ntiles.ptr(),
+                out_f32: d_part.ptr(),
+                num_tokens: m as i32,
+                top_k: top_k as i32,
+                out_dim: lat as i32,
+                in_dim: hid as i32,
+                is_w1: 0,
+                clamp_scale: 16.0,
+            };
+            unsafe {
+                h.kernels.launch(
+                    "nc_moe_mxfp4_grouped_tc",
+                    &LaunchConfig::new([(lat as u32).div_ceil(32), max_tiles as u32, 1], [128, 1, 1], &h.stream),
+                    &mut m2,
+                )?;
+            }
+        }
+
+        let mut rn = NcMoeReduceNormArgs {
+            partials_f32: d_part.ptr(),
+            top_weights: d_wts.ptr(),
+            norm_w: d_nw.ptr(),
+            out_bf16: d_out.ptr(),
+            num_tokens: m as i32,
+            top_k: top_k as i32,
+            latent_dim: lat as i32,
+            eps: 1e-5,
+        };
+        unsafe {
+            h.kernels.launch(
+                "nc_moe_reduce_rmsnorm",
+                &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &h.stream),
+                &mut rn,
+            )?;
+        }
+        h.stream.synchronize()?;
+
+        let got = read_bf16_as_f32(&d_out, m * lat)?;
+        let got_ids = read_i32(&d_ids, m * top_k)?;
+        let got_wts = read_f32(&d_wts, m * top_k)?;
+
+        let gd_bf: Vec<f32> = gd_f.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let mut y_lat_bf = vec![bf16::ZERO; m * lat];
+        for t in 0..m {
+            let logits = &gd_bf[t * (e_cnt + lat)..t * (e_cnt + lat) + e_cnt];
+            let zt = &gd_bf[t * (e_cnt + lat) + e_cnt..(t + 1) * (e_cnt + lat)];
+            let (c_ids, c_wts) = cpu_sigmoid_bias_topk(logits, &biases, top_k, routed_scale);
+            for s in 0..top_k {
+                assert_eq!(got_ids[t * top_k + s] as usize, c_ids[s]);
+                assert!((got_wts[t * top_k + s] - c_wts[s]).abs() <= 1e-4);
+            }
+            let mut acc = vec![0.0f32; lat];
+            for (&eid, &wt) in c_ids.iter().zip(c_wts.iter()) {
+                let mut h1 = vec![0.0f32; hid];
+                for r in 0..hid {
+                    let mut sum = 0.0f32;
+                    for g in 0..(lat / 32) {
+                        let ws = ue8m0_to_f32(w1s[(eid * hid + r) * (lat / 32) + g]);
+                        let mut sub = 0.0f32;
+                        for b in 0..16 {
+                            let pk = w1[(eid * hid + r) * (lat / 2) + g * 16 + b];
+                            sub += mxfp4_e2m1_to_f32(pk & 0x0F) * zt[g * 32 + 2 * b];
+                            sub += mxfp4_e2m1_to_f32(pk >> 4) * zt[g * 32 + 2 * b + 1];
+                        }
+                        sum += sub * ws;
+                    }
+                    h1[r] = cpu_clamped_relu2(sum, 16.0);
+                }
+                for r in 0..lat {
+                    let mut sum = 0.0f32;
+                    for g in 0..(hid / 32) {
+                        let ws = ue8m0_to_f32(w2s[(eid * lat + r) * (hid / 32) + g]);
+                        let mut sub = 0.0f32;
+                        for b in 0..16 {
+                            let pk = w2[(eid * lat + r) * (hid / 2) + g * 16 + b];
+                            sub += mxfp4_e2m1_to_f32(pk & 0x0F) * h1[g * 32 + 2 * b];
+                            sub += mxfp4_e2m1_to_f32(pk >> 4) * h1[g * 32 + 2 * b + 1];
+                        }
+                        sum += sub * ws;
+                    }
+                    acc[r] += wt * sum;
+                }
+            }
+            for d in 0..lat {
+                y_lat_bf[t * lat + d] = bf16::from_f32(acc[d]);
+            }
+        }
+        let nw_bf: Vec<bf16> = norm_w.iter().map(|&v| bf16::from_f32(v)).collect();
+        let want_norm = cpu_rmsnorm_bf16(&y_lat_bf, &nw_bf, 1e-5);
+        for i in 0..m * lat {
+            let tol = if m <= 8 { 2.5e-2 } else { 8e-2 };
+            assert!(
+                (got[i] - want_norm[i].to_f32()).abs() <= tol,
+                "m={m} out[{i}] got={} want={}",
+                got[i],
+                want_norm[i].to_f32()
+            );
+        }
+    }
+    Ok(())
+}
