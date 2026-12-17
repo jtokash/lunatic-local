@@ -11,6 +11,7 @@ use tokenizer::Tokenizer;
 pub mod decisions;
 pub mod http;
 pub mod inkling_chat;
+pub mod mistral_chat;
 pub mod qwen4_chat;
 pub mod responses;
 
@@ -236,6 +237,7 @@ pub enum ModelDialect {
     Qwen,
     Flint,
     Inkling,
+    Mistral,
 }
 
 #[cfg(feature = "vulkan")]
@@ -1091,7 +1093,9 @@ impl Engine {
     }
 
     pub fn model_dialect(&self) -> ModelDialect {
-        if self.is_inkling() {
+        if self.tok.is_tekken() {
+            ModelDialect::Mistral
+        } else if self.is_inkling() {
             ModelDialect::Inkling
         } else if self.is_flint() {
             ModelDialect::Flint
@@ -1173,6 +1177,9 @@ impl Engine {
                     }
                 }
                 ModelDialect::Flint => {}
+                ModelDialect::Mistral => {
+                    text_strs[i].push_str("[IMG]");
+                }
             }
         }
         let mut out = Vec::with_capacity(text_strs.len());
@@ -1322,7 +1329,9 @@ impl Engine {
         messages: &[(String, String)],
         reasoning_effort: Option<&str>,
     ) -> String {
-        if self.is_inkling() {
+        if self.tok.is_tekken() {
+            mistral_chat::render_mistral_v15_simple(system, messages, reasoning_effort)
+        } else if self.is_inkling() {
             Self::render_chat_inkling_effort(system, messages, reasoning_effort)
         } else if self.is_qwen4() {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)

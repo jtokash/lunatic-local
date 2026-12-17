@@ -1074,6 +1074,11 @@ fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
+        ModelDialect::Mistral => format!(
+            "<s>[SYSTEM_PROMPT]{SYSTEM_PROMPT}[/SYSTEM_PROMPT]\
+             [MODEL_SETTINGS]{{\"reasoning_effort\": \"low\"}}[/MODEL_SETTINGS]\
+             [INST]Content to evaluate:\n{rendered_state}\n\n"
+        ),
     }
 }
 
@@ -1085,6 +1090,7 @@ fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
         }
         ModelDialect::Flint => "<|assistant|><think></think>",
         ModelDialect::Qwen => "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        ModelDialect::Mistral => "[/INST][THINK][/THINK]",
     }
 }
 
