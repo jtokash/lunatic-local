@@ -846,20 +846,25 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
-            } else if arch == "qwen35moe" || (arch == "qwen35" && gpu.coopmat.supported && gpu.coopmat.f16_m == 8) {
+            } else if arch == "qwen35moe" || (arch == "qwen35" && model::qwen35_gpu::Qwen35Gpu::supports_prefill(&gpu)) {
                 let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
                 // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode
-                // (while still getting full XMX CoopMat prefill + prefix cache!). Explicit `--n-draft N` always overrides.
+                // Explicit --draft selects the Wave32 block drafter instead of embedded MTP.
+                let df = draft_path.filter(|_| gpu.coopmat.f16_m == 16 && n_draft > 0);
                 let dense_iq4xs = !cfg.is_moe()
                     && sc.tensor("blk.0.ffn_gate.weight").is_some_and(|e| e.canonical.name().starts_with("IQ"));
                 let eff_nd = if n_draft == usize::MAX {
-                    if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
+                    if df.is_some() { 7 } else if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
                 } else {
                     n_draft
                 };
-                let load_mtp = eff_nd > 0 && cfg.has_mtp_block();
+                let load_mtp = df.is_none() && eff_nd > 0 && cfg.has_mtp_block();
                 let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
-                let q35 = model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?;
+                let mut q35 = model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?;
+                if let Some(path) = df {
+                    q35.load_dflash(&gpu, &g, &sc, path)?;
+                    eprintln!("lunatic-local: loaded Wave32 DFlash {}", path.display());
+                }
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {
@@ -1034,7 +1039,7 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
                 ModelGraph::Qwen35Metal(qm) => qm.has_dflash(),
-                ModelGraph::Qwen35(q35, nd) => q35.has_mtp && *nd > 0,
+                ModelGraph::Qwen35(q35, nd) => (q35.has_mtp || q35.has_dflash()) && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => (q4.dflash2.is_some() || q4.has_mtp) && *nd > 0,
                 ModelGraph::Flint(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
@@ -1401,7 +1406,7 @@ impl Engine {
                         }
                         ModelGraph::Qwen35(q35, nd) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && model::suffix::suffix_enabled() {
+                            if greedy && !q35.has_dflash() && model::suffix::suffix_enabled() {
                                 q35.set_prediction_tokens(prediction_tokens);
                                 if !shadow_views.is_empty() {
                                     q35.set_shadow_views(shadow_views.to_vec());
@@ -1415,14 +1420,17 @@ impl Engine {
                                     }
                                 }
                             }
-                            let use_mtp = greedy && q35.has_mtp && *nd > 0;
-                            let prefix = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
-                            cached = prefix;
-                            let suffix = &ids[prefix..];
-                            if use_mtp {
-                                let _ = q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                            if greedy && q35.has_dflash() {
+                                q35.generate_stream_dflash(gpu, g, ids, max_new, *nd, &mut s)?;
                             } else {
-                                let _ = q35.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                                let use_mtp = greedy && q35.has_mtp && *nd > 0;
+                                cached = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                                let suffix = &ids[cached..];
+                                if use_mtp {
+                                    q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                                } else {
+                                    q35.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                                }
                             }
                         }
                         ModelGraph::Qwen4(q4, nd) => {

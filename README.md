@@ -574,9 +574,31 @@ Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wa
 | Whisper Large v3 Turbo (full 30 s window) | 442.65 ms | 58.0× |
 | Whisper Large v3 (full 30 s window) | 1,004.90 ms | 25.6× |
 
+### Qwen3.5 / 3.6 / 3.8 on AMD RDNA 3.5 (Vulkan)
+
+Wave32 devices with 16×16×16 FP16 cooperative matrices and FP32 accumulation use batched dense projections, chunked Gated DeltaNet, causal attention and grouped MoE. Large graphs are submitted in smaller batches to stay below the AMD compute-ring watchdog. Image prompts use the same prefill engine with 3D M-RoPE.
+
+On a Radeon 890M (RADV), a 131-token prompt gave the following **single-run** times excluding model loading. Serial means replaying the same IDs through `Qwen35Gpu::step` one at a time, not the old HTTP server. Cosine compares the final vocabulary logits. These are not Strix Halo measurements.
+
+| GGUF | Serial | Batched | Cosine |
+|---|---:|---:|---:|
+| Qwen3.5-4B Q4_K_M | 4.58 s | 0.29 s | 0.99992 |
+| Qwen3.5-9B IQ4_XS | 7.80 s | 0.95 s | 0.99993 |
+| Qwen3.6-35B-A3B UD-IQ4_XS | 4.57 s | 0.45 s | 0.99604 |
+| Qwen3.8-27B UD-IQ4_XS | 23.89 s | 2.18 s | 0.99998 |
+
+For greedy text generation, prefer a GGUF with an embedded MTP block (`--n-draft 1`); use `--no-draft` to compare. A separate Qwen3.5-4B DFlash GGUF is **opt-in** for dense targets with a Q6_K output head and burst verification enabled (hidden width below 4096):
+
+```bash
+./target/release/lunatic-local serve models/Qwen3.5-4B/Qwen3.5-4B-Q4_K_M.gguf \
+  --ctx 2048 --draft models/dflash35/qwen35-4b-dflash-Q4_0.gguf --n-draft 7
+```
+
+This path supports 128-wide draft heads, context up to 65,536 and blocks up to 16. It verifies linear proposals against the target, rebuilds draft state for each prompt instead of reusing text-only prefix checkpoints, and switches to serial decode on low acceptance. It does not use Weaver or speculative sampling. DFlash can speed up predictable continuations but slow down prose. Batched and serial floating-point reductions differ, so near-tied greedy choices can change. For reproducible comparisons, set `QWEN35_TEST_MODEL` to an absolute GGUF path with a built `.qsc` and run `cargo test --release -p model --test qwen35_wmma prefill -- --ignored --nocapture`.
+
 ### Vision on AMD RDNA 3.5 (Vulkan)
 
-Pass `--mmproj /path/to/mmproj-F16.gguf` to `serve` with the matching GGUF model. Check for `"vision":true` in `/v1/models`. The Wave32 path packs the rotated Q/K and V tensors into FP16, pads non-aligned head widths for WMMA and writes unpadded attention output for the projection. Live `/v1/chat/completions` image requests were tested on Radeon 890M with Qwen4-35B-A3B (72-wide fused QKV) and Inkling-2-Mini (64-wide separate Q/K/V).
+Pass `--mmproj /path/to/mmproj-F16.gguf` to `serve` with the matching GGUF model. Check for `"vision":true` in `/v1/models`. The Wave32 path packs the rotated Q/K and V tensors into FP16, pads non-aligned head widths for WMMA and writes unpadded attention output for the projection. Live `/v1/chat/completions` image requests were tested on Radeon 890M with Qwen3.5-4B/9B, Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B (72-wide fused QKV) and Inkling-2-Mini (64-wide separate Q/K/V).
 
 ### Flint v1.1 & Qwen4-35B-A3B on AMD RDNA 3.5 (`gfx1150` Live / `gfx1151` Strix Halo)
 

@@ -1,11 +1,11 @@
-//! Unified Vulkan + Intel Xe2/Xe3 XMX GPU engine for Qwen 3.5 & Qwen 3.6
+//! Unified Vulkan (Intel Xe2/Xe3 XMX and AMD RDNA Wave32) GPU engine for Qwen 3.5 & Qwen 3.6
 //! (`qwen35` dense 0.8B–27B and `qwen35moe` MoE 35B-A3B / 122B-A10B, plus Qwen 3.8-27B).
 //!
 //! Features:
 //! - Static pre-recorded `M=1` / `M=2` decode graphs with Split-K dynamic-GQA XMX attention
 //!   (`4:1`, `6:1`, `8:1`, `16:1`), `Q8_0` KV cache, and zero-copy circular GDN state slots.
-//! - Batched XMX Cooperative Matrix prefill (`qwen35_prefill.rs`, `PF_CHUNK <= 2048`) with
-//!   chunkwise XMX Gated DeltaNet, causal XMX FA2, grouped XMX MoE (split or fused `gate_up`),
+//! - Batched XMX / Wave32 cooperative matrix prefill (`qwen35_prefill.rs`, `PF_CHUNK <= 2048`) with
+//!   chunkwise Gated DeltaNet, causal FA2, grouped MoE (split or fused `gate_up`),
 //!   and 0-VRAM `gemv.comp` fallback for rare Unsloth Dynamic quantizations.
 //! - GPU-resident multi-turn prefix caching (4 slots) for fast multi-turn chat & `/v1/decisions`.
 //! - Optional native 1-layer MTP (`nextn_layers == 1`), tied word embeddings (`0.8B–4B`),
@@ -677,6 +677,7 @@ pub struct Qwen35Gpu {
     mtp_id_map: Option<Vec<u32>>,
     prediction_tokens: Option<Vec<u32>>,
     shadow_views: Vec<Vec<u32>>,
+    dflash: Option<WaveDraft>,
     prefill: Option<Qwen35Prefill>,
     // Decode buffer handles
     i_frame: usize,
@@ -708,7 +709,21 @@ pub struct Qwen35Gpu {
     mrope_delta: Cell<i32>,
 }
 
+struct WaveDraft {
+    runner: crate::dflash_gpu::DFlashGpu,
+    // Keep the mmap alive for imported weight buffers.
+    _sc: Sidecar,
+}
+
 impl Qwen35Gpu {
+    /// Keep engine selection and prefill construction on the same device contract.
+    pub fn supports_prefill(gpu: &Gpu) -> bool {
+        let cm = &gpu.coopmat;
+        let wave32 = gpu.has_ssc && gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32
+            && (cm.f16_m, cm.f16_n, cm.f16_k) == (16, 16, 16);
+        cm.supported && (cm.f16_m == 8 || wave32)
+    }
+
     pub fn new(
         g: &Gguf,
         cfg: &Qwen35Config,
@@ -1407,10 +1422,11 @@ impl Qwen35Gpu {
             (None, None)
         };
 
-        // Batched XMX prefill engine (adaptive chunk cap so every single Vulkan submit stays well under ~3s xe DRM timeout!)
-        let pf_cap = if !is_moe && e >= 4096 { 128 } else { 1024 };
-        let intel_xmx = gpu.coopmat.supported && gpu.coopmat.f16_m == 8 && hd == 256;
-        let prefill = if intel_xmx {
+        // Bound submission time on large dense models, particularly on integrated GPUs.
+        let pf_cap = if !is_moe && e >= 4096 {
+            if gpu.coopmat.f16_m == 8 { 128 } else { 256 }
+        } else { 1024 };
+        let prefill = if Self::supports_prefill(gpu) && hd == 256 && ds == 128 {
             Some(Qwen35Prefill::new(
                 cfg,
                 gpu,
@@ -1462,6 +1478,7 @@ impl Qwen35Gpu {
             mtp_id_map,
             prediction_tokens: None,
             shadow_views: Vec::new(),
+            dflash: None,
             prefill,
             i_frame,
             i_h,
@@ -1490,6 +1507,88 @@ impl Qwen35Gpu {
         };
         this.reset_state(gpu)?;
         Ok(this)
+    }
+
+    pub fn has_dflash(&self) -> bool {
+        self.dflash.is_some()
+    }
+
+    pub fn load_dflash(&mut self, gpu: &Gpu, g: &Gguf, sc: &Sidecar, path: &std::path::Path) -> Result<()> {
+        anyhow::ensure!(gpu.coopmat.f16_m == 16 && !self.cfg.is_moe() && !self.has_mtp
+            && self.cmd_ver_q6kp_m4.is_some() && self.dflash.is_none(),
+            "Wave32 DFlash requires a dense Qwen3.5 target with Q6_K burst verification");
+        let draft = Gguf::open(path)?;
+        let cfg = crate::dflash_gpu::DFlashConfig::from_gguf(&draft)?;
+        let cache = path.with_extension("qsc");
+        if Sidecar::open(&cache).map_or(true, |s| s.needs_rebuild(&draft) || s.header().align < 4096) {
+            sidecar::build(&draft, &cache, 4096)?;
+        }
+        let dsc = Sidecar::open(&cache)?;
+        let pf = self.prefill.as_mut().context("DFlash requires batched prefill")?;
+        let cap = pf.chunk_cap();
+        let taps = pf.init_taps(gpu, &cfg.target_layers)?;
+        let runner = crate::dflash_gpu::DFlashGpu::build(None, self.ctx as usize, self.cfg.n_embd as usize,
+            self.cfg.vocab_size as usize, taps, g, sc, &draft, &dsc, gpu, cap)?;
+        self.dflash = Some(WaveDraft { runner, _sc: dsc });
+        Ok(())
+    }
+
+    /// Greedy linear verification. Draft KV is regenerated from committed target
+    /// features, never from rejected rows or from a text-only prefix checkpoint.
+    pub fn generate_stream_dflash(&mut self, gpu: &Gpu, g: &Gguf, ids: &[u32], max_new: usize,
+        n_draft: usize, sink: &mut dyn FnMut(u32) -> bool) -> Result<usize> {
+        if ids.is_empty() || max_new == 0 { return Ok(0); }
+        anyhow::ensure!(ids.len() <= self.ctx as usize, "prompt exceeds DFlash context");
+        let max_new = max_new.min(self.ctx as usize - ids.len());
+        if max_new == 0 { return Ok(0); }
+        self.reset_state(gpu)?;
+        let df = &self.dflash.as_ref().context("missing DFlash runner")?.runner;
+        let width = df.cfg.block_size.min(n_draft.saturating_add(1));
+        let mut pos = 0u32;
+        for chunk in ids.chunks(df.max_inject) {
+            self.run_pf_slice(gpu, chunk, pos, false)?;
+            df.inject(gpu, pos, chunk.len())?;
+            pos += chunk.len() as u32;
+        }
+        self.tok_hist.extend_from_slice(ids);
+        self.record_kv_written(0, ids, false);
+        gpu.submit_recorded(&self.cmd_out_head)?;
+        let mut first = [0u32];
+        gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut first))?;
+        let mut pending = first[0];
+        let mut emitted = 0;
+        let mut rounds = 0;
+        let mut committed = 0;
+        let mut drafting = true;
+        loop {
+            emitted += 1;
+            if !sink(pending) || emitted == max_new { return Ok(emitted); }
+            let n = width.min(max_new - emitted + 1);
+            if !drafting || n < 2 {
+                pending = self.step(gpu, pending, pos)?.0;
+                pos += 1;
+                continue;
+            }
+            let df = &self.dflash.as_ref().unwrap().runner;
+            let (proposal, _) = df.propose(gpu, g, pending, pos, n)?;
+            let mut burst = vec![pending];
+            burst.extend(proposal.top1);
+            let (accepted, bonus) = self.verify_and_commit_burst(gpu, &burst, pos, false)?;
+            for &token in &burst[1..1 + accepted] {
+                emitted += 1;
+                if !sink(token) || emitted == max_new { return Ok(emitted); }
+            }
+            // A partial hit costs a second prefill to replay the committed prefix.
+            // Stop paying that cost on low-acceptance continuations.
+            rounds += 1;
+            committed += accepted + 1;
+            drafting = rounds < 2 || committed >= rounds * width.min(6);
+            if drafting && emitted + 1 < max_new {
+                self.dflash.as_ref().unwrap().runner.inject(gpu, pos, accepted + 1)?;
+            }
+            pos += accepted as u32 + 1;
+            pending = bonus;
+        }
     }
 
     pub fn reset_state(&mut self, gpu: &Gpu) -> Result<()> {
@@ -1807,7 +1906,7 @@ impl Qwen35Gpu {
         Ok(())
     }
 
-    /// Verify a burst of `W` (`<= 16`) tokens in ONE XMX prefill pass + `ceil(W/4)` bit-exact Q6KP M=4 argmax sweeps,
+    /// Verify a burst of `W` (`<= 16`) tokens in one batched prefill pass + `ceil(W/4)` bit-exact Q6KP M=4 argmax sweeps,
     /// returning `(n_accepted_drafts, bonus_tok)` with exact committed state (`0 ms` rollback on full accept!).
     fn verify_and_commit_burst(&mut self, gpu: &Gpu, burst: &[u32], pos: u32, with_mtp: bool) -> Result<(usize, u32)> {
         let e = self.cfg.n_embd as usize;
@@ -1846,7 +1945,7 @@ impl Qwen35Gpu {
         if commit_n < w {
             // Partial accept: restore pre-burst state and commit ONLY `burst[..commit_n]` bit-exactly!
             self.restore_ver_state(gpu, with_mtp)?;
-            if commit_n >= 3 {
+            if commit_n >= 3 || self.dflash.is_some() {
                 self.run_pf_slice(gpu, &burst[..commit_n], pos, with_mtp)?;
             } else {
                 let mut emb_tmp = vec![0.0f32; e];
@@ -2155,7 +2254,7 @@ impl Qwen35Gpu {
             bail!("multimodal prompt len {total} exceeds ctx {}", self.ctx);
         }
         if self.prefill.is_none() {
-            bail!("Qwen35Gpu multimodal prefill requires XMX CoopMat prefill");
+            bail!("Qwen35Gpu multimodal prefill requires XMX or Wave32 cooperative matrix prefill");
         }
         self.reset_state(gpu)?;
         let chunk_cap = self.prefill.as_ref().unwrap().chunk_cap();

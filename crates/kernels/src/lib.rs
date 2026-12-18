@@ -10,6 +10,8 @@ pub mod cohere_asr;
 pub mod nemotron_asr;
 pub mod whisper;
 pub mod elementwise;
+#[cfg(not(target_os = "macos"))]
+pub const DFLASH35_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dflash35.spv"));
 pub mod flint;
 pub mod inkling;
 pub mod qwen4;

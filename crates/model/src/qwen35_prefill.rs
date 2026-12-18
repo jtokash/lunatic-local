@@ -1,7 +1,7 @@
-//! Unified batched XMX Cooperative Matrix prefill engine for Qwen 3.5 & Qwen 3.6
+//! Batched XMX / Wave32 cooperative matrix prefill for Qwen 3.5, 3.6 & 3.8
 //! (`qwen35` dense and `qwen35moe` MoE) on Vulkan (`PF_CHUNK <= 2048`).
 //!
-//! Uses hardware Xe2/Xe3 8x16x16 XMX for all native dense projections (`qwen4_mm.comp`),
+//! Uses Xe2/Xe3 8x16x16 XMX or RDNA 16x16x16 WMMA for dense projections (`qwen4_mm.comp`),
 //! chunkwise parallel Gated DeltaNet (`qwen4_gdn_chunk.comp`), causal FlashAttention-2
 //! (`qwen4_qsa_fa.comp`, dense `SPARSE=0`, F16 or Q8_0 KV), and grouped MoE (`qwen4_moe_mm.comp`),
 //! with a zero-VRAM `gemv.comp` (`gl_WorkGroupID.y = n`) fallback for rare Unsloth Dynamic
@@ -117,6 +117,8 @@ pub(crate) struct Qwen35Prefill {
     ctx: u32,
     n_cap: usize,
     gdn_snap_stride: u32,
+    large_tile_threshold: usize,
+    layer_inputs: Vec<usize>,
     bufs: Vec<Buf>,
     pipes: Vec<Pipe>,
     trunk_steps: Vec<PfStep>,
@@ -239,6 +241,8 @@ impl Qwen35Prefill {
                          bar: bool|
          -> Result<()> {
             if let Some(fmt) = mm_fmt(w.canon) {
+                // Avoid computing 128 columns for a short prompt or a 5..16-token burst.
+                let (bm_sm, bn_sm) = if gpu.coopmat.f16_m == 16 { (64, 64) } else { (bm_sm, bn_sm) };
                 let om = if out_f16 { 1 } else { 0 };
                 let aux_in = if w.canon == Canonical::Nvfp4 { &bufs[i_ones_ws] } else { tab };
                 let p_sm = push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, bm_sm, bn_sm, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?);
@@ -387,6 +391,7 @@ impl Qwen35Prefill {
 
         // ---- Build trunk steps ----
         let mut trunk_steps: Vec<PfStep> = Vec::with_capacity(blocks.len() * 14 + 4);
+        let mut layer_inputs = Vec::with_capacity(blocks.len());
         for (il, blk) in blocks.iter().enumerate() {
             // 1. Attention RMSNorm (fuses previous dense block's FFN residual add when il > 0 && !is_moe!)
             let add_prev = il > 0 && !is_moe;
@@ -409,6 +414,9 @@ impl Qwen35Prefill {
                 gy_is_n: true,
                 bar: il > 0,
             });
+
+            // The fused residual add is complete: i_pf_h now holds layer il's raw input.
+            layer_inputs.push(trunk_steps.len());
 
             // 2. Mixer (GDN or Full Attention) -> writes `i_sub_out [N, E]`
             match &blk.mixer {
@@ -610,14 +618,37 @@ impl Qwen35Prefill {
             ctx,
             n_cap,
             gdn_snap_stride,
+            large_tile_threshold: if gpu.coopmat.f16_m == 16 { 65 } else { 256 },
             bufs,
             pipes,
             trunk_steps,
+            layer_inputs,
             mtp_steps,
             i_pf_frame,
             i_pf_h,
             i_pf_tok_emb,
         })
+    }
+
+    pub fn init_taps(&mut self, gpu: &Gpu, layers: &[usize]) -> Result<&Buf> {
+        anyhow::ensure!(!layers.is_empty() && layers.len() <= self.layer_inputs.len()
+            && layers.iter().all(|&l| l < self.layer_inputs.len()), "invalid DFlash target layers");
+        let e = self.cfg.n_embd;
+        let stride = e * layers.len() as u32;
+        let idx = alloc_bytes(&mut self.bufs, gpu, self.n_cap as u64 * stride as u64 * 2)?;
+        let h = &self.bufs[self.i_pf_h];
+        let taps = &self.bufs[idx];
+        let pi = push_pipe(&mut self.pipes, pipe_q4_op(gpu, Q4_OP_PACK_TAP_F16, 1, h, taps, h, h, h, h)?);
+        // Insert in reverse execution order, preserving the GGUF feature-column order.
+        let mut slots: Vec<_> = layers.iter().enumerate().collect();
+        slots.sort_by_key(|&(_, &l)| std::cmp::Reverse(l));
+        for (col, &layer) in slots {
+            self.trunk_steps.insert(self.layer_inputs[layer], PfStep::Op {
+                pi, push: q4_op_push(Q4_OP_PACK_TAP_F16, e, stride, col as u32 * e, 0, 0, 0.0, 0.0),
+                gx: e.div_ceil(512), gy_is_n: true, bar: true,
+            });
+        }
+        Ok(taps)
     }
 
     pub fn chunk_cap(&self) -> usize {
@@ -630,7 +661,7 @@ impl Qwen35Prefill {
 
     pub fn run_chunk(&self, gpu: &Gpu, _pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
         let n32 = n as u32;
-        let use_lg = n >= 256;
+        let use_lg = n >= self.large_tile_threshold;
         let bn_moe = if n >= 512 { PF_MOE_BN_LARGE } else { PF_MOE_BN_SMALL };
         let steps_iter = self.trunk_steps.iter().chain(if with_mtp { self.mtp_steps.iter() } else { [].iter() });
         let cap = self.trunk_steps.len() + if with_mtp { self.mtp_steps.len() } else { 0 };
@@ -722,6 +753,17 @@ impl Qwen35Prefill {
             .zip(pushes.iter())
             .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
             .collect();
-        gpu.run_items(&items, 1)
+        // A single 27B dispatch graph can exceed the AMD compute-ring
+        // watchdog. Bound work per submit without shrinking the GEMM tiles.
+        // run_items waits for completion before the next submit.
+        if gpu.coopmat.f16_m == 16 && (self.cfg.n_embd >= 4096 || n > 512) {
+            let mut secs = 0.0;
+            for batch in items.chunks(128) {
+                secs += gpu.run_items(batch, 1)?;
+            }
+            Ok(secs)
+        } else {
+            gpu.run_items(&items, 1)
+        }
     }
 }
