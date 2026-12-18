@@ -111,6 +111,46 @@ fn repack_canon_rows(canon: Canonical, rows: usize, k: usize, seed: usize) -> (V
 }
 
 #[test]
+fn wave32_fixed_width_gemv_and_iq4_tail() {
+    let Ok(gpu) = Gpu::new() else { return; };
+    if !use_qsa_wave32(&gpu) { return; }
+    let upload = |bytes: &[u8]| {
+        let b = gpu.alloc(bytes.len() as u64).unwrap();
+        gpu.write_buf(&b, bytes).unwrap();
+        b
+    };
+    // Widths include fewer than four blocks and a final half-wave of blocks.
+    for blocks in [2u32, 10, 16] {
+        let k = blocks as usize * 256;
+        let rows = 24usize;
+        let x: Vec<_> = (0..k).map(|i| (i as f32 * 0.037).sin()).collect();
+        let (q, s) = quant::quantize_acts(&x);
+        let bq = upload(bytemuck::cast_slice(&q));
+        let bs = upload(bytemuck::cast_slice(&s));
+        for canon in [Canonical::Iq4Xs, Canonical::Q5K, Canonical::Q6K] {
+            let (codes, params, _) = repack_canon_rows(canon, rows, k, 11);
+            let bc = upload(&codes);
+            let bp = upload(&params);
+            let out = gpu.alloc((rows * 4) as u64).unwrap();
+            let bufs = [&bc, &bp, &bq, &bs, &out];
+            let pipe = if canon == Canonical::Iq4Xs {
+                gpu.new_pipe(kernels::L4T_SPV, &bufs, 8, 256, &[(1, blocks)])
+            } else {
+                kernels::inkling::pipe_kq_single(&gpu, canon, k as u32, bufs)
+            }.unwrap();
+            let pc = kernels::PcL4t { n_rows: rows as u32, n_blocks: blocks };
+            gpu.run_items(&[Item::Dispatch(&pipe, bytemuck::bytes_of(&pc), rows as u32 / 8)], 1).unwrap();
+            let mut got = vec![0.0f32; rows];
+            gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut got)).unwrap();
+            let expected = quant::gemv_ref(canon, &codes, &params, rows as u64, k as u64, &x);
+            for (a, b) in got.iter().zip(expected) {
+                assert!((a-b).abs() < 0.002 + b.abs() * 0.0001, "{canon:?} K={k}: {a} != {b}");
+            }
+        }
+    }
+}
+
+#[test]
 fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
     let Ok(gpu) = Gpu::new() else { return; };
     if !gpu.coopmat.supported {

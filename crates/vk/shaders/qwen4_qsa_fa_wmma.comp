@@ -84,14 +84,10 @@ void load_kv_row_w32(uint kb, uint dst, uint lane) {
         }
     } else {
         // 4 u32 scales (8 f16s) + 64 u32 int8 codes (2 u32/lane = 4 f16vec2/lane!)
-        uint sw = (lane < 4u) ? kv.u[kb + lane] : 0u;
-        vec2 sc01 = unpackHalf2x16(subgroupShuffle(sw, 0u));
-        vec2 sc23 = unpackHalf2x16(subgroupShuffle(sw, 1u));
-        vec2 sc45 = unpackHalf2x16(subgroupShuffle(sw, 2u));
-        vec2 sc67 = unpackHalf2x16(subgroupShuffle(sw, 3u));
-        uint g0 = lane >> 3u; // 0..3 -> first 4 blocks of 32
-        float d0 = (g0 == 0u) ? sc01.x : ((g0 == 1u) ? sc01.y : ((g0 == 2u) ? sc23.x : sc23.y));
-        float d1 = (g0 == 0u) ? sc45.x : ((g0 == 1u) ? sc45.y : ((g0 == 2u) ? sc67.x : sc67.y));
+        uint pair = kb + (lane >> 4u);
+        uint halfIndex = (lane >> 3u) & 1u;
+        float d0 = unpackHalf2x16(kv.u[pair])[halfIndex];
+        float d1 = unpackHalf2x16(kv.u[pair + 2u])[halfIndex];
         uint w0 = kv.u[kb + 4u + lane];
         uint w1 = kv.u[kb + 4u + 32u + lane];
         sh_kv[dst + lane * 2u + 0u]         = f16vec2(vec2(float(bitfieldExtract(int(w0), 0, 8)),  float(bitfieldExtract(int(w0), 8, 8)))  * d0);
@@ -268,33 +264,28 @@ void main() {
         barrier();
 
         // 4. Parallel Wave32 online softmax over BC=32 keys (8 sgs x 4 rows/sg, 32 lanes = 32 keys!)
-        for (uint sub = 0u; sub < 4u; ++sub) {
+        [[unroll]] for (uint sub = 0u; sub < 4u; ++sub) {
             uint r = sg * 4u + sub;
             float m_old = sh_m[r];
-            float sv = (lane < k_len) ? sh_s[r * SCF + lane] : -3.4e38;
-            float m_blk = subgroupMax(sv);
-            float p_val = 0.0;
-            float alpha = 1.0;
-            if (m_blk > -1e30) {
-                float m_new = max(m_old, m_blk);
-                alpha = (m_old > -1e30) ? ((m_new > m_old) ? exp2(m_old - m_new) : 1.0) : 0.0;
-                p_val = (lane < k_len && sv > -1e30) ? exp2(sv - m_new) : 0.0;
-                float l_blk = subgroupAdd(p_val);
-                if (lane == 0u) {
-                    sh_l[r] = sh_l[r] * alpha + l_blk;
-                    sh_m[r] = m_new;
-                    sh_alpha[r] = alpha;
-                }
-            } else if (lane == 0u) {
-                sh_alpha[r] = 1.0;
+            // The score producer fills masked lanes with a finite sentinel.
+            // An entirely masked tile must leave the running sum unchanged.
+            float sv = sh_s[r * SCF + lane];
+            float m_new = max(m_old, subgroupMax(sv));
+            float alpha = exp2(m_old - m_new);
+            float p_val = sv > -1e30 ? exp2(sv - m_new) : 0.0;
+            float l_blk = subgroupAdd(p_val);
+            if (lane == 0u) {
+                sh_l[r] = sh_l[r] * alpha + l_blk;
+                sh_m[r] = m_new;
+                sh_alpha[r] = alpha;
             }
             float p1 = subgroupShuffleXor(p_val, 1u);
             if ((lane & 1u) == 0u) {
                 sh_p[r * SC + (lane >> 1u)] = f16vec2(p_val, p1);
             }
         }
-        barrier();
-
+        // K was last read before the score barrier. The barrier after the V
+        // load also publishes probabilities and row stats to the PV waves.
         // 5. Load V[k_start..k_start+k_len] into sh_kv
         for (uint c = sg; c < BC; c += 8u) {
             uint dst = c * SD;

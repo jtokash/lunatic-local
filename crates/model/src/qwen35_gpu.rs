@@ -390,19 +390,8 @@ impl DenseW {
             }
             Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
                 let p = if m == 1 {
-                    let (fmt, cb, pb) = match self.canon {
-                        Canonical::Q3K => (3, 96, 14),
-                        Canonical::Q4K => (5, 128, 16),
-                        Canonical::Q5K => (6, 160, 16),
-                        _ => (7, 192, 18),
-                    };
-                    gpu.new_pipe(
-                        kernels::KQ_SPV,
-                        &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
-                        8,
-                        256,
-                        &[(0, fmt), (1, cb), (2, pb)],
-                    )?
+                    kernels::inkling::pipe_kq_single(gpu, self.canon, self.k,
+                        [&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]])?
                 } else {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };
@@ -410,12 +399,13 @@ impl DenseW {
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
             }
             Canonical::Iq4Xs if m == 1 && self.k % 256 == 0 => {
+                let spec = [(1, self.k / 256)];
                 let p = gpu.new_pipe(
                     kernels::L4T_SPV,
                     &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
                     8,
                     256,
-                    &[],
+                    if use_qsa_wave32(gpu) { &spec } else { &[] },
                 )?;
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), self.rows.div_ceil(8), 1))
@@ -761,6 +751,9 @@ pub struct Qwen35Gpu {
 
 struct WaveDraft {
     runner: crate::dflash_gpu::DFlashGpu,
+    // Only prompt features are known to be present across requests. Never
+    // restore a target checkpoint past this independently validated prefix.
+    injected: Vec<u32>,
     // Keep the mmap alive for imported weight buffers.
     _sc: Sidecar,
 }
@@ -1617,29 +1610,38 @@ impl Qwen35Gpu {
         let taps = pf.init_taps(gpu, &cfg.target_layers)?;
         let runner = crate::dflash_gpu::DFlashGpu::build(None, self.ctx as usize, self.cfg.n_embd as usize,
             self.cfg.vocab_size as usize, taps, g, sc, &draft, &dsc, gpu, cap)?;
-        self.dflash = Some(WaveDraft { runner, _sc: dsc });
+        self.dflash = Some(WaveDraft { runner, injected: Vec::new(), _sc: dsc });
         Ok(())
     }
 
-    /// Greedy linear verification. Draft KV is regenerated from committed target
-    /// features, never from rejected rows or from a text-only prefix checkpoint.
+    /// Greedy linear verification. Only reuse checkpoints covered by both the
+    /// target KV and the injected draft KV, never rejected proposal rows.
     pub fn generate_stream_dflash(&mut self, gpu: &Gpu, g: &Gguf, ids: &[u32], max_new: usize,
         n_draft: usize, sink: &mut dyn FnMut(u32) -> bool) -> Result<usize> {
         if ids.is_empty() || max_new == 0 { return Ok(0); }
         anyhow::ensure!(ids.len() <= self.ctx as usize, "prompt exceeds DFlash context");
         let max_new = max_new.min(self.ctx as usize - ids.len());
         if max_new == 0 { return Ok(0); }
-        self.reset_state(gpu)?;
-        let df = &self.dflash.as_ref().context("missing DFlash runner")?.runner;
-        let width = df.cfg.block_size.min(n_draft.saturating_add(1));
-        let mut pos = 0u32;
-        for chunk in ids.chunks(df.max_inject) {
+        let df = self.dflash.as_ref().context("missing DFlash runner")?;
+        let width = df.runner.cfg.block_size.min(n_draft.saturating_add(1));
+        let cap = df.runner.max_inject;
+        let common = df.injected.iter().zip(ids).take_while(|(a, b)| a == b).count();
+        let hit = self.restore_prefix_bounded(gpu, ids, false, common)?;
+        self.dflash.as_mut().unwrap().injected.truncate(hit);
+        let mut pos = hit as u32;
+        for chunk in ids[hit..].chunks(cap) {
             self.run_pf_slice(gpu, chunk, pos, false)?;
-            df.inject(gpu, pos, chunk.len())?;
+            let df = self.dflash.as_mut().unwrap();
+            df.runner.inject(gpu, pos, chunk.len())?;
+            df.injected.extend_from_slice(chunk);
+            self.tok_hist.extend_from_slice(chunk);
+            self.record_kv_written(pos as usize, chunk, false);
             pos += chunk.len() as u32;
+            let remaining = ids.len() - pos as usize;
+            if remaining == 0 || (64..64 + cap).contains(&remaining) {
+                self.save_prefix_ckpt(gpu, false)?;
+            }
         }
-        self.tok_hist.extend_from_slice(ids);
-        self.record_kv_written(0, ids, false);
         gpu.submit_recorded(&self.cmd_out_head)?;
         let mut first = [0u32];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut first))?;
@@ -1677,7 +1679,10 @@ impl Qwen35Gpu {
             // can outweigh serial decode on low-acceptance continuations.
             rounds += 1;
             committed += accepted + 1;
-            drafting = rounds < 2 || committed >= rounds * width.min(6);
+            // A wide verify amortizes a larger head sweep, but a poor first
+            // round should not force another 16-row pass on prose.
+            let minimum = if width > 8 { width.div_ceil(2) } else { width.min(6) };
+            drafting = (rounds < 2 && committed >= minimum.div_ceil(2)) || committed >= rounds * minimum;
             if drafting && emitted + 1 < max_new {
                 self.dflash.as_ref().unwrap().runner.inject(gpu, pos, accepted + 1)?;
             }
@@ -1696,6 +1701,7 @@ impl Qwen35Gpu {
         self.gpu_mtp_kv_tokens.clear();
         self.last_prefix_hit = 0;
         self.mrope_delta.set(0);
+        if let Some(df) = &mut self.dflash { df.injected.clear(); }
         for ps in &mut self.prefix_slots {
             ps.tokens.clear();
             ps.has_mtp_h = false;
@@ -1766,10 +1772,14 @@ impl Qwen35Gpu {
     }
 
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool) -> Result<usize> {
+        self.restore_prefix_bounded(gpu, prompt, with_mtp, prompt.len())
+    }
+
+    fn restore_prefix_bounded(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool, limit: usize) -> Result<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
-            if l == 0 || l >= prompt.len() {
+            if l == 0 || l >= prompt.len() || l > limit {
                 continue;
             }
             if with_mtp && self.has_mtp && !ps.has_mtp_h {
@@ -1899,6 +1909,11 @@ impl Qwen35Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off += chunk_n;
+            // Retain one chunk boundary before the prompt tail. A changed
+            // question invalidates the full-prompt recurrent snapshot.
+            if use_qsa_wave32(gpu) && (64..64 + chunk_cap).contains(&(tokens.len() - off)) {
+                self.save_prefix_ckpt(gpu, with_mtp)?;
+            }
         }
         total_secs += gpu.submit_recorded(&self.cmd_out_head)?;
         let mut pred = [0u32; 1];
@@ -2001,21 +2016,22 @@ impl Qwen35Gpu {
         Ok(())
     }
 
-    /// Verify a burst of `W` (`<= 16`) tokens in one batched prefill pass + `ceil(W/4)` bit-exact Q6KP M=4 argmax sweeps,
-    /// returning `(n_accepted_drafts, bonus_tok)` with exact committed state (`0 ms` rollback on full accept!).
+    /// Verify in one batched prefill and at most ceil(W/4) LM head sweeps.
+    /// Returns the number of accepted proposals and the next target token.
     fn verify_and_commit_burst(&mut self, gpu: &Gpu, burst: &[u32], pos: u32, with_mtp: bool) -> Result<(usize, u32)> {
         let e = self.cfg.n_embd as usize;
         let row_bytes = (e * 4) as u64;
         let w = burst.len();
+        anyhow::ensure!((1..=16).contains(&w), "invalid verification width {w}");
         self.backup_ver_state(gpu, with_mtp)?;
         self.run_pf_slice(gpu, burst, pos, with_mtp)?;
 
-        // Score all `w` rows with bit-exact Q6KP (BATCH_M = 4) directly from `pf.i_pf_h`!
-        let mut ver_toks = vec![0u32; w];
+        // A rejection makes every later LM sweep redundant. The target token
+        // on the first mismatch (or final row) is already the bonus.
         let mut am4 = [0u32; 4];
         let cmd_v4 = self.cmd_ver_m4.as_ref().unwrap();
         let mut c0 = 0usize;
-        while c0 < w {
+        let (n_acc, bonus) = 'verify: loop {
             let cnt = (w - c0).min(4);
             {
                 let pf = self.prefill.as_ref().unwrap();
@@ -2026,15 +2042,13 @@ impl Qwen35Gpu {
             }
             let _ = gpu.submit_recorded(cmd_v4)?;
             gpu.read_buf(&self.keep[self.i_ver_am4], bytemuck::cast_slice_mut(&mut am4))?;
-            ver_toks[c0..c0 + cnt].copy_from_slice(&am4[..cnt]);
-            c0 += cnt;
-        }
-
-        let mut n_acc = 0usize;
-        while n_acc + 1 < w && ver_toks[n_acc] == burst[n_acc + 1] {
-            n_acc += 1;
-        }
-        let bonus = ver_toks[n_acc];
+            for &target in &am4[..cnt] {
+                if c0 + 1 == w || target != burst[c0 + 1] {
+                    break 'verify (c0, target);
+                }
+                c0 += 1;
+            }
+        };
         let commit_n = n_acc + 1;
 
         if commit_n < w {

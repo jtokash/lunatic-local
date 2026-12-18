@@ -45,6 +45,7 @@ enum PfStep {
     Mm {
         pi_sm: usize,
         pi_lg: usize,
+        pi_wide: Option<usize>,
         m: u32,
         k: u32,
         bm_sm: u32,
@@ -256,7 +257,12 @@ impl Qwen35Prefill {
                 } else {
                     p_sm
                 };
-                steps.push(PfStep::Mm { pi_sm: p_sm, pi_lg: p_lg, m: w.rows, k: w.k, bm_sm, bn_sm, bm_lg, bn_lg, bar });
+                // Large dense projections amortize the weight unpack over 256
+                // queries. Keep the 128-column path for short prompts and tails.
+                let pi_wide = if use_qsa_wave32(gpu) && !is_moe && e >= 4096 && bm_lg == 128 && bn_lg == 128 {
+                    Some(push_pipe(pipes, pipe_q4_mm(gpu, fmt, true, om, 128, 256, &keep[w.ci], &keep[w.pi], x_f16_buf, y_buf, aux_in, dummy)?))
+                } else { None };
+                steps.push(PfStep::Mm { pi_sm: p_sm, pi_lg: p_lg, pi_wide, m: w.rows, k: w.k, bm_sm, bn_sm, bm_lg, bn_lg, bar });
             } else {
                 // Rare Unsloth Dynamic quant (`IQ3_S`, `IQ3_XXS`, `IQ2_*`, `Q3_K`, `Q2_K`, `IQ4_NL`): 0-VRAM `gemv.comp` fallback!
                 let mut cur_bar = bar;
@@ -705,8 +711,10 @@ impl Qwen35Prefill {
 
         for st in steps_iter {
             match st {
-                PfStep::Mm { pi_sm, pi_lg, m, k, bm_sm, bn_sm, bm_lg, bn_lg, bar } => {
-                    let (pi, bm, bn) = if use_lg { (*pi_lg, *bm_lg, *bn_lg) } else { (*pi_sm, *bm_sm, *bn_sm) };
+                PfStep::Mm { pi_sm, pi_lg, pi_wide, m, k, bm_sm, bn_sm, bm_lg, bn_lg, bar } => {
+                    let (pi, bm, bn) = if let Some(pi) = pi_wide.filter(|_| n > 128) {
+                        (pi, 128, 256)
+                    } else if use_lg { (*pi_lg, *bm_lg, *bn_lg) } else { (*pi_sm, *bm_sm, *bn_sm) };
                     let pc = PcQ4Mm { m: *m, n: n32, k: *k, split_k: 1, hc: 1 };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
                     meta.push((pi, m.div_ceil(bm), n32.div_ceil(bn), 1, *bar));

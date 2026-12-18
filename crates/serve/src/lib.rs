@@ -854,7 +854,10 @@ impl Engine {
                 let dense_iq4xs = !cfg.is_moe()
                     && sc.tensor("blk.0.ffn_gate.weight").is_some_and(|e| e.canonical.name().starts_with("IQ"));
                 let eff_nd = if n_draft == usize::MAX {
-                    if df.is_some() { 7 } else if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
+                    if df.is_some() {
+                        // Amortize the large dense target sweep over a full draft block.
+                        if cfg.n_embd >= 4096 { 15 } else { 7 }
+                    } else if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
                 } else {
                     n_draft
                 };
@@ -1424,6 +1427,7 @@ impl Engine {
                             }
                             if greedy && q35.has_dflash() {
                                 q35.generate_stream_dflash(gpu, g, ids, max_new, *nd, &mut s)?;
+                                cached = q35.last_prefix_hit;
                             } else {
                                 let use_mtp = greedy && q35.has_mtp && *nd > 0;
                                 cached = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
