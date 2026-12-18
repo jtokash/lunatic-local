@@ -325,7 +325,8 @@ fn qwen35_dense_eval_logits_batch_parity_order_and_interleave() -> Result<()> {
         let mut tok_cold = Vec::new();
         cold.generate_stream(&gpu, &shared_chat, 6, None, &mut |t| { tok_cold.push(t); true })?;
         let mut tok_after = Vec::new();
-        q35.generate_stream(&gpu, &shared_chat, 6, None, &mut |t| { tok_after.push(t); true })?;
+        let cached = q35.restore_prefix_or_reset(&gpu, &shared_chat, false)?;
+        q35.generate_stream(&gpu, &shared_chat[cached..], 6, None, &mut |t| { tok_after.push(t); true })?;
         assert_eq!(tok_after, tok_cold, "Qwen35Gpu post-batch chat drifted");
     }
 
@@ -530,7 +531,10 @@ fn qwen35_moe_eval_logits_batch_parity_and_subbatch_chunking() -> Result<()> {
     let mut tok_cold = Vec::new();
     cold.generate_stream(&gpu, &chat_p, 6, None, &mut |t| { tok_cold.push(t); true })?;
     let mut tok_after = Vec::new();
-    eng.generate_stream(&gpu, &chat_p, 6, None, &mut |t| { tok_after.push(t); true })?;
+    // Like serve, restore the live prefix before passing only the suffix to generate_stream.
+    let cached = eng.restore_prefix_or_reset(&gpu, &chat_p, false)?;
+    assert_eq!(cached, prefix.len());
+    eng.generate_stream(&gpu, &chat_p[cached..], 6, None, &mut |t| { tok_after.push(t); true })?;
     assert_eq!(tok_after, tok_cold, "Qwen35Gpu MoE post-batch chat drifted");
     Ok(())
 }
