@@ -320,6 +320,13 @@ fn main() -> Result<()> {
             } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
                 Model::Nemotron(model::cohere_asr::WeightFmt::from_str(&quant_s)?)
             } else {
+                #[cfg(all(feature = "vulkan", target_os = "macos"))]
+                if cfg_txt.contains("\"whisper\"") {
+                    Model::Whisper(model::cohere_asr::CohereQuant::from_str(&quant_s)?)
+                } else {
+                    anyhow::bail!("unsupported ASR model in {} (expected cohere_asr_v2, nemotron3_5_asr, or whisper)", model_dir.display());
+                }
+                #[cfg(not(all(feature = "vulkan", target_os = "macos")))]
                 anyhow::bail!("unsupported ASR model in {} (expected cohere_asr_v2 or nemotron3_5_asr)", model_dir.display());
             };
             let mut engine = Engine::load(model_dir, model, device)?;

@@ -7,6 +7,8 @@ use std::path::Path;
 pub enum Model {
     Cohere(CohereQuant),
     Nemotron(WeightFmt),
+    #[cfg(all(feature = "vulkan", target_os = "macos"))]
+    Whisper(CohereQuant),
 }
 
 pub enum Engine {
@@ -19,6 +21,8 @@ pub enum Engine {
     Cohere(model::cohere_asr_gpu::CohereAsrGpu, vk::Gpu),
     #[cfg(feature = "vulkan")]
     Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu, vk::Gpu),
+    #[cfg(all(feature = "vulkan", target_os = "macos"))]
+    Whisper(model::whisper_gpu::WhisperGpu, vk::Gpu),
 }
 
 impl Engine {
@@ -48,6 +52,11 @@ impl Engine {
                     model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, dir, q)?,
                     gpu,
                 ),
+                #[cfg(target_os = "macos")]
+                Model::Whisper(q) => Self::Whisper(
+                    model::whisper_gpu::WhisperGpu::load(&gpu, dir, q)?,
+                    gpu,
+                ),
             })
         }
         #[cfg(not(feature = "vulkan"))]
@@ -70,6 +79,8 @@ impl Engine {
             Self::Cohere(e, gpu) => e.transcribe(gpu, pcm, lang, mode, true, max_tokens),
             #[cfg(feature = "vulkan")]
             Self::Nemotron(e, gpu) => e.transcribe(gpu, pcm, lang),
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            Self::Whisper(e, gpu) => e.transcribe(gpu, pcm, lang, "transcribe", max_tokens),
         }
     }
 }
