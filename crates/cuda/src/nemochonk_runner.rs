@@ -353,6 +353,8 @@ struct NemoWorkspace {
     dsa_b16_state: DeviceBuffer, // i32  [MAX_SPEC_W, 4]
     dsa_tie_ords: DeviceBuffer,  // u32  [MAX_SPEC_W, 8192]
     dsa_tie_idxs: DeviceBuffer,  // i32  [MAX_SPEC_W, 8192]
+    dsa_split_acc: DeviceBuffer, // f32  [MAX_SPEC_W, n_heads, 8, head_dim]
+    dsa_split_lse: DeviceBuffer, // f32  [MAX_SPEC_W, n_heads, 8, 2]
     dsa_attn_out: DeviceBuffer,  // bf16 [max_batch, n_heads * hd]
     // Dense & Shared FFN workspace
     dense_h1: DeviceBuffer,      // bf16 [max_batch, max(hidden_dim, moe_hidden * n_shared)]
@@ -651,6 +653,8 @@ impl NemoChonkCuda {
             dsa_b16_state: a(MAX_SPEC_W * 16)?,
             dsa_tie_ords: a(MAX_SPEC_W * 8192 * 4)?,
             dsa_tie_idxs: a(MAX_SPEC_W * 8192 * 4)?,
+            dsa_split_acc: a(MAX_SPEC_W * cfg.n_heads * 8 * cfg.head_dim * 4)?,
+            dsa_split_lse: a(MAX_SPEC_W * cfg.n_heads * 8 * 2 * 4)?,
             dsa_attn_out: a(max_batch * cfg.n_heads * cfg.head_dim * 2)?,
             dense_h1: a(max_batch * max_ffn_h * 2)?,
             moe_gate_down: a(max_batch * (cfg.moe_num_experts + cfg.moe_latent_dim).max(1) * 2)?,
@@ -1047,11 +1051,18 @@ impl NemoChonkCuda {
             }
         }
 
+        let num_splits = if m <= MAX_SPEC_W && seq_cap > 256 && !env_flag("LUNATIC_NO_MQA_SPLITK") {
+            8usize
+        } else {
+            1usize
+        };
         let mut mq = NcDsaMqaArgs {
             qkv: self.ws.dsa_qkv.ptr(),
             kv_cache: cache.kv_cache.ptr(),
             topk_indices: self.ws.dsa_topk.ptr(),
             attn_out: self.ws.dsa_attn_out.ptr(),
+            split_acc: self.ws.dsa_split_acc.ptr(),
+            split_lse: self.ws.dsa_split_lse.ptr(),
             pos_ptr,
             base_pos: base_pos as i32,
             num_tokens: m as i32,
@@ -1060,13 +1071,22 @@ impl NemoChonkCuda {
             qkv_stride: qkv_rows as i32,
             topk: topk as i32,
             fp8_kv_cache: i32::from(cache.fp8_kv),
+            num_splits: num_splits as i32,
+            _pad: 0,
         };
         unsafe {
             self.kernels.launch(
                 "nc_dsa_sparse_mqa",
-                &LaunchConfig::new([self.cfg.n_heads as u32, m as u32, 1], [128, 1, 1], &self.stream_main),
+                &LaunchConfig::new([self.cfg.n_heads as u32, m as u32, num_splits as u32], [128, 1, 1], &self.stream_main),
                 &mut mq,
             )?;
+            if num_splits > 1 {
+                self.kernels.launch(
+                    "nc_dsa_sparse_mqa_merge",
+                    &self.cfg_pdl([self.cfg.n_heads as u32, m as u32, 1], [128, 1, 1], &self.stream_main, m),
+                    &mut mq,
+                )?;
+            }
         }
 
         self.launch_linear_bf16(
@@ -1148,7 +1168,7 @@ impl NemoChonkCuda {
             unsafe {
                 self.kernels.launch(
                     "nc_moe_mxfp4_decode",
-                    &self.cfg_pdl([(hid as u32).div_ceil(32), (m * top_k) as u32, 1], [128, 1, 1], stream, m),
+                    &self.cfg_pdl([(hid as u32).div_ceil(16), (m * top_k) as u32, 1], [128, 1, 1], stream, m),
                     &mut m1,
                 )?;
             }
@@ -1172,7 +1192,7 @@ impl NemoChonkCuda {
             unsafe {
                 self.kernels.launch(
                     "nc_moe_mxfp4_decode",
-                    &self.cfg_pdl([(lat as u32).div_ceil(32), (m * top_k) as u32, 1], [128, 1, 1], stream, m),
+                    &self.cfg_pdl([(lat as u32).div_ceil(16), (m * top_k) as u32, 1], [128, 1, 1], stream, m),
                     &mut m2,
                 )?;
             }
@@ -2558,7 +2578,10 @@ impl NemoChonkCuda {
         let use_mtp = self.weights.mtp.is_some();
         let has_pred = prediction_tokens.is_some_and(|p| !p.is_empty());
         let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
-        let allow_ctx_burst = greedy && !env_flag("LUNATIC_NO_CTX_BURST");
+        // Only enable automatic 5-gram context bursting when explicitly requested via `LUNATIC_CTX_BURST=1`
+        // (or when `prediction_tokens` is provided via `has_pred`), so GPU MTP keeps its full 1.55-1.80 tok/verify
+        // acceptance rate without 0-accept n-gram interruptions and `--no-draft` stays pure `M = 1`!
+        let allow_ctx_burst = greedy && env_flag("LUNATIC_CTX_BURST");
         let mut ctx_burst_cooldown = 0usize;
         let mut ema_acc: f32 = 0.8;
         let mut cur_mtp_depth: usize = self

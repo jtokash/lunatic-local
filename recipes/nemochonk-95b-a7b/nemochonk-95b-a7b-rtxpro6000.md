@@ -68,10 +68,18 @@ Inspect VRAM budget at `128K` (`131,072`) or `1M` (`1,048,576`) context before s
   --n-gen 256 \
   --verify-parity
 
-# 128K (131,072-token) Needle-in-a-Haystack retrieval test
+# 128K (131,072-token) Needle-in-a-Haystack retrieval test (3,348 tok/s cold prefill)
 ./target/release/perf_nemochonk \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --ctx 135168 \
   --chunk 2048 \
   --niah 131072
+
+# Multi-turn Cold vs Warm Append-Hit (62-66 ms TTFT, up to 599x faster!) vs Branch-Hit Agentic Sweep (16K..128K)
+./target/release/perf_nemochonk \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --ctx 135168 \
+  --chunk 2048 \
+  --n-gen 128 \
+  --agentic-bench 16384,32768,65536,131072
 ```

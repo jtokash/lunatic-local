@@ -45,10 +45,35 @@ NotImplementedError: ML5 MXFP4 CuTe experts: kernel does not support current dev
 
 ---
 
-## 4. Long-Context (`128K` NIAH & Full `1M` Allocation) and Full HTTP Surface Verification
+## 4. Cold vs Prefix-Hit Multi-Turn Long Agentic Context (`16K` – `128K`) & Full `1M` Context
+
+### 4.1 Long-Context Architecture Optimizations
+1. **`NemoPrefixRing` (`16`-Slot GPU-Resident `DtoD` `GDP` Checkpoint Ring + In-Place Post-Turn Continuation)**:
+   - Tracks `active_tokens` and `dsa_lineage` across both prefill and generated assistant turns. Append-only multi-turn agentic tool loops resume in-place in **`0.00 ms`** (`15 us` `DtoD` on branch/retry snapback, zero PCIe host copies), saving coarse `prompt.len() / 8` checkpoints, a `prompt.len() - 256` tail-anchor right before the active user turn, prompt-end, and post-generation turn-end checkpoints (`452 MiB` total VRAM across 16 ring slots).
+2. **`sm_120a` `QMMA.SF.16832` FP8 Tensor-Core Tiled `DSA` Indexer (`nc_dsa_indexer_scores_tc`)**:
+   - Tiles `4` query tokens × `4` indexer heads (`16` `E4M3` rows) against `32` cached `E4M3` key rows on hardware FP8 Tensor Cores with upper-triangle causal tile skipping, boosting `128K` (`131,072`-token) cold prefill by **`+32.3%`** (`2,545.0 -> 3,367.2 tok/s`, saving `12.6 s` on `128K` cold TTFT).
+3. **64-SM Parallel Long-Context `Top-2048` Selector (`nc_dsa_topk_par_*`) & `SPLIT_K = 8` `fp8_ds_mla` Sparse-MQA (`nc_dsa_sparse_mqa` + `nc_dsa_sparse_mqa_merge`)**:
+   - Parallelizes `valid_len > 4,096` 16-bit MSB radix selection across `64` SMs (self-resetting in L2 for CUDA Graphs) and splits `2,048` selected `fp8_ds_mla` KV rows across `8` KV splits (`128..384` CTAs across all `188` SMs), boosting `16K–128K` long-context decode by **`+28% to +44%`** (`179–194 tok/s` CLI / **`254.1 tok/s`** HTTP SSE at `64K` context).
+
+### 4.2 Direct CLI Multi-Turn Agentic Benchmark (`perf_nemochonk --agentic-bench`, `1× RTX PRO 6000 Server Edition` ECC-On)
+
+| Context | Cold Turn 1 TTFT (`ms` / Prefill `tok/s`) | Warm Append-Hit Turn 2 (`cached %` / TTFT `ms` / Speedup) | Warm Subagent Branch-Hit Turn 3 (`cached %` / TTFT `ms` / Speedup) | Long-Context Agentic Decode (`tok/s`) |
+|---:|---:|---:|---:|---:|
+| **`16K` (`16,384`)** | `4,863.5 ms` (`3,368.8 tok/s`) | **`99.5%` (`16,511`) / `62.3 ms` (`78.0×`)** | **`98.5%` (`16,128`) / `116.5 ms` (`41.7×`)** | **`179.0 tok/s`** |
+| **`32K` (`32,768`)** | `9,586.7 ms` (`3,418.1 tok/s`) | **`99.8%` (`32,895`) / `62.9 ms` (`152.3×`)** | **`99.3%` (`32,512`) / `122.8 ms` (`78.1×`)** | **`181.4 tok/s`** |
+| **`64K` (`65,536`)** | `19,067.4 ms` (`3,437.1 tok/s`) | **`99.9%` (`65,663`) / `63.0 ms` (`302.5×`)** | **`99.6%` (`65,280`) / `122.9 ms` (`155.2×`)** | **`194.3 tok/s`** |
+| **`128K` (`131,072`)** | `39,617.0 ms` (`3,308.5 tok/s`) | **`99.9%` (`131,199`) / `66.2 ms` (`598.9×`)** | **`99.8%` (`130,816`) / `129.3 ms` (`306.3×`)** | **`163.4 tok/s`** |
+
+### 4.3 Live HTTP SSE `64K` (`62,645`-Token) Multi-Turn Agentic Tool-Calling Session (`lunatic-local serve`)
+
+- **Turn 1 (Cold `62,645`-token Rust repo + tool declarations)**: SSE TTFT **`18,850.6 ms`** (`3,323.2 tok/s`), **`186.1 tok/s`** generation (`[THINK]...[/THINK]` + native tool call `run_cargo_test({"package":"distributed","test_filter":"shard_42"})`).
+- **Turn 2 (Warm `[TOOL_RESULTS]` continuation, `62,919` tokens, `cached_tokens: 62,645` [`99.56%`])**: SSE TTFT **`207.1 ms` (`91.0×` faster TTFT)** including full HTTP JSON + Tekken re-tokenization.
+- **Turn 3 (Warm parallel subagent branch on shared `62.6K` repo, `62,644` tokens, `cached_tokens: 62,389` [`99.59%`])**: SSE TTFT **`155.9 ms` (`120.9×` faster TTFT)**, **`254.1 tok/s`** SSE decode at `62.6K` context.
+
+### 4.4 `128K` Needle-in-a-Haystack, Full `1M` Context Window, and All 9 HTTP Surfaces
 
 - **`128K` (`131,072`-token) Needle-in-a-Haystack (`perf_nemochonk --niah 131072`)**:
-  - `pass=true | needle_pos=65,534 | prefill=51.50s (2,545.0 tok/s) | total=51.62s | answer="LUNA-7391-BLACKWELL"`
+  - `pass=true | needle_pos=65,534 | prefill=39.15s (3,347.7 tok/s) | total=39.22s | answer="LUNA-7391-BLACKWELL"`
 - **Full `1M` (`1,048,576`-token) Context Window (`perf_nemochonk --ctx 1048576 --n-gen 64`)**:
   - Allocates all `8` trunk `528 B` `fp8_ds_mla` + `132 B` FP8 Indexer caches + `mtp_layers.0` cache (`~6.29 GiB` KV/Indexer + `51.93 GiB` weights = `~58.9 GiB / 95.0 GiB` VRAM) in `11.03 s` and decodes at **`222.6 tok/s`**.
 - **End-to-End HTTP Endpoints (`lunatic-local serve --ctx 131072`)**:
@@ -67,7 +92,7 @@ NotImplementedError: ML5 MXFP4 CuTe experts: kernel does not support current dev
 ## 5. Compiler & Sanitizer Audit (`sm_120a`)
 
 - **`nvcc -arch=sm_120a -Xptxas=-v` (`crates/cuda/cu/nemochonk_ops.cu`)**:
-  - **All 20 entry kernels**: **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`** (`nc_moe_mxfp4_decode`: `35` regs, `8,192 B` smem; `nc_moe_mxfp4_grouped_tc`: `44` regs, `592 B` smem; `nc_dsa_sparse_mqa`: `48` regs, `4,128 B` smem; `nc_dsa_topk_select`: `40` regs, `1,036 B` smem; `nc_gdp_h3_recur`: `168` regs, `1,296 B` smem; `nc_wide_write_read_rmsnorm`: `47` regs, `96 B` smem).
-- **`compute-sanitizer` on `RTX PRO 6000` (`sm_120a`)**:
-  - `--tool memcheck`: **`ERROR SUMMARY: 0 errors`** (`nemochonk_kernels` & `nemochonk_parity`)
-  - `--tool racecheck`: **`RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)`** (`nemochonk_kernels` & `nemochonk_parity`)
+  - **All 26 entry kernels**: **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`** (`nc_moe_mxfp4_decode`: `38` regs, `8,192 B` smem [`12` CTAs/SM `100%` occupancy]; `nc_moe_mxfp4_grouped_tc`: `40` regs, `592 B` smem; `nc_dsa_indexer_scores_tc`: `30` regs, `6,336 B` smem; `nc_dsa_sparse_mqa`: `40` regs, `4,128 B` smem; `nc_dsa_sparse_mqa_merge`: `37` regs; `nc_dsa_topk_par_hist`/`emit`/`pick_b16`/`finish`: `22`/`26`/`38`/`40` regs; `nc_gdp_h3_recur`: `168` regs, `1,296 B` smem; `nc_wide_write_read_rmsnorm`: `47` regs, `96 B` smem).
+- **`compute-sanitizer` on `RTX PRO 6000` (`sm_120a`, including Blackwell `PDL`)**:
+  - `--tool memcheck`: **`ERROR SUMMARY: 0 errors`** (`nemochonk_kernels` `7/7` & `nemochonk_parity` `4/4`)
+  - `--tool racecheck`: **`RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)`** (`nemochonk_kernels` `7/7` & `nemochonk_parity` `4/4`)

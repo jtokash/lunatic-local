@@ -98,6 +98,7 @@ fn nemochonk_ops_cubin_is_embedded_for_each_build_target() -> Result<()> {
         "nc_dsa_topk_par_emit",
         "nc_dsa_topk_par_finish",
         "nc_dsa_sparse_mqa",
+        "nc_dsa_sparse_mqa_merge",
         "nc_moe_router_topk",
         "nc_moe_mxfp4_decode",
         "nc_moe_pack_unique_experts",
@@ -597,6 +598,8 @@ fn dsa_fp8_indexer_topk_and_fp8_ds_mla_sparse_mqa_match_cpu() -> Result<()> {
         kv_cache: d_kv_cache.ptr(),
         topk_indices: d_topk.ptr(),
         attn_out: d_out.ptr(),
+        split_acc: 0,
+        split_lse: 0,
         pos_ptr: 0,
         base_pos: 0,
         num_tokens: seq as i32,
@@ -605,6 +608,8 @@ fn dsa_fp8_indexer_topk_and_fp8_ds_mla_sparse_mqa_match_cpu() -> Result<()> {
         qkv_stride: qkv_stride as i32,
         topk: topk as i32,
         fp8_kv_cache: 1,
+        num_splits: 1,
+        _pad: 0,
     };
     unsafe {
         h.kernels.launch(

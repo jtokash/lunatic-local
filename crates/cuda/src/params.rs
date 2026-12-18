@@ -2054,6 +2054,8 @@ pub struct NcDsaMqaArgs {
     pub kv_cache: DPtr,     // const u8* [max_ctx, 528] or const bf16* [max_ctx, 512]
     pub topk_indices: DPtr, // const i32* [num_tokens, topk]
     pub attn_out: DPtr,     // bf16* [num_tokens, n_heads * head_dim]
+    pub split_acc: DPtr,    // f32* [num_tokens, n_heads, num_splits, head_dim]
+    pub split_lse: DPtr,    // f32* [num_tokens, n_heads, num_splits, 2] ([m_max, l_sum])
     pub pos_ptr: DPtr,      // const i32* [1]
     pub base_pos: i32,
     pub num_tokens: i32,
@@ -2062,8 +2064,10 @@ pub struct NcDsaMqaArgs {
     pub qkv_stride: i32,
     pub topk: i32,
     pub fp8_kv_cache: i32,
+    pub num_splits: i32,
+    pub _pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<NcDsaMqaArgs>() == 72);
+const _: () = assert!(std::mem::size_of::<NcDsaMqaArgs>() == 96);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
