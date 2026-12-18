@@ -287,13 +287,13 @@ fn main() -> Result<()> {
             let port = flag("--port", 8080);
             let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
             #[cfg(any(feature = "cuda", feature = "vulkan"))]
-            if model_path.is_dir() {
-                let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
+            {
+                let quant_opt = flag_str("--quant");
                 if let Some(info) = lunatic_asr::inspect_model(model_path)? {
                     let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
-                    let engine = lunatic_asr::AsrEngine::load(model_path, Some(&quant_s), device)?;
+                    let engine = lunatic_asr::AsrEngine::load(model_path, quant_opt.as_deref(), device)?;
                     return lunatic_local::asr_http::serve_asr_http(bind_addr, info.name, engine, mode, max_tokens);
                 }
             }
@@ -358,17 +358,18 @@ fn main() -> Result<()> {
             let model_dir = Path::new(positional.get(1).context("model directory required")?);
             let lang = flag_str("--lang");
             let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
-            let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
+            let task = lunatic_asr::Task::from_str(&flag_str("--task").unwrap_or_else(|| "transcribe".into()))?;
+            let quant_opt = flag_str("--quant");
             let max_tokens = flag("--max-tokens", 448) as usize;
             let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
-            let mut engine = lunatic_asr::AsrEngine::load(model_dir, Some(&quant_s), device)?;
+            let mut engine = lunatic_asr::AsrEngine::load(model_dir, quant_opt.as_deref(), device)?;
             if args.iter().any(|a| a == "--stdin-jsonl") {
                 run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
             } else {
                 let wav_path = Path::new(positional.get(2).context("WAV audio path required (or pass --stdin-jsonl)")?);
                 let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
                 let (text, tm) = engine.transcribe(&pcm, &lunatic_asr::TranscribeOptions {
-                    language: lang, mode, max_tokens, ..Default::default()
+                    language: lang, task, mode, max_tokens, ..Default::default()
                 })?;
                 eprintln!(
                     "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",

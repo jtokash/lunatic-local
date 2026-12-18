@@ -175,6 +175,7 @@ dependencies = [
  "serde_json",
  "sidecar",
  "tempfile",
+ "tokenizer",
 ]
 
 [[package]]

@@ -242,7 +242,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
 
 impl ModelSpec {
     pub fn supports_translate(&self) -> bool {
-        self.id == "whisper-large-v3"
+        self.id == "whisper-large-v3" || self.id == "nemotron-3.5-transcribe-30b-a4b"
     }
 }
 
@@ -907,6 +907,38 @@ pub const MODELS: &[ModelSpec] = &[
         features: "multilingual transcription and translation to English",
         quants: &speech_presets([1.2, 1.9, 3.1, 2.45]),
     },
+    ModelSpec {
+        id: "nemotron-3.5-transcribe-30b-a4b",
+        name: "Nemotron 3.5 Transcribe 30B-A4B",
+        kind: ModelKind::Asr,
+        arch: "nemotron_h_moe_transcribe",
+        params: "30B MoE (4B active) + PEE",
+        kv_bytes_per_tok: 3_072.0,
+        state_bytes_per_slot: 50_331_648.0,
+        fixed_gib: 1.60,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "40-language ASR + speech translation, 1-hour audio, zero-cuBLAS CUDA",
+        quants: &[
+            QuantEntry {
+                name: "IQ4_NL",
+                weights_gib: 18.2,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE)",
+            },
+            QuantEntry {
+                name: "NVFP4",
+                weights_gib: 20.6,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "native NVFP4 GGUF (24–32 GiB GPU)",
+            },
+        ],
+    },
 ];
 
 pub fn find_hardware(id: &str) -> Option<&'static HardwareTarget> {
@@ -1145,14 +1177,16 @@ mod tests {
             let rendered: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
-            assert_eq!(rows.len(), 5, "{}", hw.id);
+            let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 };
+            assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
-                assert_eq!(row["quantizations"].as_array().unwrap().len(), 4);
-                assert_eq!(row["supports_translate"], id == "whisper-large-v3");
+                let is_30b = id == "nemotron-3.5-transcribe-30b-a4b";
+                assert_eq!(row["quantizations"].as_array().unwrap().len(), if is_30b { 2 } else { 4 });
+                assert_eq!(row["supports_translate"], id == "whisper-large-v3" || is_30b);
                 let recommended: Vec<_> = row["quantizations"].as_array().unwrap().iter()
                     .filter(|q| q["recommended"] == true).map(|q| q["name"].as_str().unwrap()).collect();
-                assert_eq!(recommended, ["q4_1"]);
+                assert_eq!(recommended, [if is_30b { "IQ4_NL" } else { "q4_1" }]);
             }
         }
     }
