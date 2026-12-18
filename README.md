@@ -9,6 +9,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 
 | Platform | Backend | Status |
 |---|---|---|
+| **NVIDIA Blackwell Workstation** (`1× RTX PRO 6000`, `sm_120a`, 96 GB GDDR7, 188 SMs) | CUDA (`Mistral 5 Nano` / `NemoChonk-Nano-95B-A7B-Preview` native consolidated `MXFP4` Latent Shortcut-MoE + 3-Householder `GDP` + `fp8_ds_mla` `DSA` + depth-3 `MTP` + `1M` context) | **Supported** (`228.7 tok/s` MTP / `247.5 tok/s` reasoning / `407.5 tok/s` `BurstEdit` / `4,221 tok/s` `pp4096` — [`docs/superpowers/specs/2026-12-18-nemochonk-rtxpro6000-benchmarks.md`](docs/superpowers/specs/2026-12-18-nemochonk-rtxpro6000-benchmarks.md)) |
 | **NVIDIA Blackwell** (RTX 5090, `sm_120a`, 32 GB GDDR7) | CUDA (native FP4/FP8 MMA + CUDA Graphs) | **Supported** (tuned & benchmarked) |
 | **NVIDIA DGX Spark** (`GB10`, ARM64 `sm_121a`, 48 SMs, 128 GB unified LPDDR5x) | CUDA (`sm_121a` FP4/FP8 MMA + `4×2` tiled FP8 `hc_down` + decode QSA indexer + paired DFlash2 ring attention + cgroup-safe UMA budget) | **Supported** (tuned & benchmarked — [`docs/superpowers/specs/2026-12-16-gb10-cuda-benchmarks.md`](docs/superpowers/specs/2026-12-16-gb10-cuda-benchmarks.md)) |
 | **NVIDIA Blackwell Mainstream** (1× or 2× RTX 5060 Ti 16GB PCIe `TP=1\|2`, `sm_120a`, 16/32 GB GDDR7, 36 SMs) | CUDA (Blackwell PDL + 1–8 bit `.qsc` 2-row/IMMA32 + HF `Qwen4-35B-A3B-NVFP4` + `DFlash2` PCIe `TP=2` + `< 20 GiB` auto `Q8_0`/`FP8` KV & OOM-guarded PLE) | **Supported** (tuned & benchmarked) |
@@ -83,7 +84,7 @@ kernels, native speculative decoding, and zero-bloat serving.
   (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
-  detection (`qwen4`/`qwen4exp`, `qwen35moe`, `qwen35`, `inkling2_loop`, `flint`).
+  detection (`nemochonk` / Mistral 5 Tekken v15 consolidated safetensors, `qwen4`/`qwen4exp`, `qwen35moe`, `qwen35`, `inkling2_loop`, `flint`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
 

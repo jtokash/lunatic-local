@@ -46,11 +46,48 @@ pub fn mistral_effort_setting(effort: Option<&str>) -> (&'static str, bool) {
     }
 }
 
+/// Format a `serde_json::Value` with exact Python `json.dumps` spacing (`": "` and `", "`).
+pub fn format_python_json(v: &Value) -> String {
+    fn write_val(v: &Value, out: &mut String) {
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                out.push_str(&serde_json::to_string(v).unwrap_or_default());
+            }
+            Value::Array(arr) => {
+                out.push('[');
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_val(item, out);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                for (i, (k, val)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    out.push_str(": ");
+                    write_val(val, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut s = String::with_capacity(256);
+    write_val(v, &mut s);
+    s
+}
+
 fn normalize_v15_tools(tools: Option<&Value>) -> Option<String> {
     let Some(Value::Array(arr)) = tools else {
         return None;
     };
-    let mut specs = Vec::with_capacity(arr.len());
+    let mut out = String::from("[");
+    let mut count = 0usize;
     for t in arr {
         let (fn_obj, ty) = if let Some(f) = t.get("function") {
             (f, t.get("type").and_then(|x| x.as_str()).unwrap_or("function"))
@@ -67,19 +104,27 @@ fn normalize_v15_tools(tools: Option<&Value>) -> Option<String> {
             .or_else(|| fn_obj.get("input_schema"))
             .cloned()
             .unwrap_or_else(|| json!({}));
-        specs.push(json!({
-            "type": ty,
-            "function": {
-                "name": name,
-                "description": desc,
-                "parameters": params,
-            }
-        }));
+        if count > 0 {
+            out.push_str(", ");
+        }
+        // Preserve exact `mistral-common` key order (`type`, `function` -> `name`, `description`, `parameters`)
+        // regardless of `serde_json::Map`'s alphabetical BTreeMap key ordering!
+        out.push_str("{\"type\": ");
+        out.push_str(&serde_json::to_string(ty).unwrap_or_default());
+        out.push_str(", \"function\": {\"name\": ");
+        out.push_str(&serde_json::to_string(name).unwrap_or_default());
+        out.push_str(", \"description\": ");
+        out.push_str(&serde_json::to_string(desc).unwrap_or_default());
+        out.push_str(", \"parameters\": ");
+        out.push_str(&format_python_json(&params));
+        out.push_str("}}");
+        count += 1;
     }
-    if specs.is_empty() {
+    if count == 0 {
         None
     } else {
-        serde_json::to_string(&specs).ok()
+        out.push(']');
+        Some(out)
     }
 }
 

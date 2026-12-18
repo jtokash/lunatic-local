@@ -1963,15 +1963,16 @@ pub struct NcGdpRecurArgs {
     pub a_log: DPtr,       // const bf16* [n_heads]
     pub dt_bias: DPtr,     // const bf16* [n_heads]
     pub o_norm_w: DPtr,    // const bf16* [n_heads * 64]
-    pub gdp_state: DPtr,   // f32* [n_heads, 64, 128] (coalesced interleaved layout)
+    pub gdp_state: DPtr,   // f32* [n_heads * 4, 64, 32] (coalesced 4-way V-sliced layout)
+    pub o_raw_f32: DPtr,   // f32* [num_tokens, n_heads * 64] (pre-RMSNorm gated readout)
     pub out: DPtr,         // bf16* [num_tokens, n_heads * 64]
-    pub state_ckpts: DPtr, // optional f32* [num_tokens - 1, n_heads, 64, 128] (0 to skip)
+    pub state_ckpts: DPtr, // optional f32* [num_tokens - 1, n_heads * 4, 64, 32] (0 to skip)
     pub num_tokens: i32,
     pub n_heads: i32,
     pub proj_stride: i32,
     pub eps: f32,
 }
-const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 80);
+const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 88);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2141,6 +2142,39 @@ pub struct NcPlainAddRmsNormArgs {
 }
 const _: () = assert!(std::mem::size_of::<NcPlainAddRmsNormArgs>() == 56);
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeDedupBuildArgs {
+    pub top_ids: DPtr,      // const i32* [total_pairs]
+    pub unique_eids: DPtr,  // i32* [total_pairs]
+    pub unique_cnts: DPtr,  // i32* [total_pairs]
+    pub unique_pairs: DPtr, // i32* [total_pairs * 4]
+    pub num_unique: DPtr,   // i32* [1]
+    pub total_pairs: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeDedupBuildArgs>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeMxfp4DedupArgs {
+    pub inp_f32: DPtr,       // const f32* ([M, in_dim] if is_w1==1 else [M * top_k, in_dim])
+    pub weights_u8: DPtr,    // const u8* [E, out_dim, in_dim / 2]
+    pub scales_u8: DPtr,     // const u8* [E, out_dim, in_dim / 32]
+    pub unique_eids: DPtr,   // const i32* [M * top_k]
+    pub unique_cnts: DPtr,   // const i32* [M * top_k]
+    pub unique_pairs: DPtr,  // const i32* [M * top_k * 4]
+    pub num_unique_ptr: DPtr,// const i32* [1]
+    pub out_f32: DPtr,       // f32* [M * top_k, out_dim]
+    pub top_k: i32,
+    pub out_dim: i32,
+    pub in_dim: i32,
+    pub is_w1: i32,
+    pub clamp_scale: f32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeMxfp4DedupArgs>() == 88);
+
 impl_kargs!(
     NcEmbedWideArgs,
     NcWideResArgs,
@@ -2157,5 +2191,7 @@ impl_kargs!(
     NcMoeMxfp4Args,
     NcMoeReduceNormArgs,
     NcMtpFuseNormCatArgs,
-    NcPlainAddRmsNormArgs
+    NcPlainAddRmsNormArgs,
+    NcMoeDedupBuildArgs,
+    NcMoeMxfp4DedupArgs
 );

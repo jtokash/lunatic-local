@@ -247,7 +247,10 @@ fn nemochonk_params_parses_72_sublayers_into_40_blocks_and_mtp() -> Result<()> {
       "residual": {
         "wide_residual": {
           "num_residuals": 3,
-          "max_forget": 0.1
+          "retention": {
+            "init": 0.999,
+            "max_forget": 0.1
+          }
         }
       }
     }"#;

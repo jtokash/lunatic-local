@@ -193,9 +193,17 @@ struct RawResidualWrap {
 }
 
 #[derive(Deserialize)]
+struct RawWideRetention {
+    max_forget: f32,
+}
+
+#[derive(Deserialize)]
 struct RawWideResidual {
     num_residuals: usize,
-    max_forget: f32,
+    #[serde(default)]
+    max_forget: Option<f32>,
+    #[serde(default)]
+    retention: Option<RawWideRetention>,
 }
 
 #[derive(Deserialize)]
@@ -318,7 +326,13 @@ impl NemoChonkConfig {
             max_position_embeddings: raw.max_position_embeddings,
             clamp_scale: raw.squared_relu_tanh_clamp_scale,
             num_residuals: raw.residual.wide_residual.num_residuals,
-            max_forget: raw.residual.wide_residual.max_forget,
+            max_forget: raw
+                .residual
+                .wide_residual
+                .retention
+                .map(|r| r.max_forget)
+                .or(raw.residual.wide_residual.max_forget)
+                .unwrap_or(0.1),
             gdp_qk_heads: raw.gdp.n_qk_heads,
             gdp_v_heads: raw.gdp.n_v_heads,
             gdp_qk_head_dim: raw.gdp.qk_head_dim,

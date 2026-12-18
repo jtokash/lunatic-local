@@ -110,7 +110,8 @@ fn main() -> Result<()> {
     let chunk: usize = parse_arg(&args, "--chunk").unwrap_or(512);
     let pp: Option<usize> = parse_arg(&args, "--pp");
     let n_gen: usize = parse_arg(&args, "--n-gen").unwrap_or(256);
-    let no_draft = has_flag(&args, "--no-draft");
+    let n_draft: Option<usize> = parse_arg(&args, "--n-draft");
+    let no_draft = has_flag(&args, "--no-draft") || n_draft == Some(0);
     let verify_parity = has_flag(&args, "--verify-parity");
     let niah_len: Option<usize> = parse_arg(&args, "--niah");
     let temp: f32 = parse_arg(&args, "--temp").unwrap_or(0.0);
@@ -127,6 +128,9 @@ fn main() -> Result<()> {
     let t_load = Instant::now();
     let opts = CudaOpts::fast(!no_draft);
     let mut runner = NemoChonkCuda::open_with_device(&model_dir, eff_ctx, chunk, opts, devices.as_deref())?;
+    if let Some(nd) = n_draft.filter(|&d| d > 0) {
+        runner.set_mtp_depth(Some(nd));
+    }
     let load_s = t_load.elapsed().as_secs_f64();
     println!(
         "NemoChonkCuda loaded in {:.2}s | dev={} ({}) | weights={:.2} GiB | ctx={} | chunk={} | draft={}",
@@ -280,7 +284,7 @@ fn main() -> Result<()> {
             1.0
         };
         println!(
-            "  [tg{} run {}/{}] {:.1} tok/s | rounds={} drafted={} accepted={} ({:.2} tok/verify) | sha256={}",
+            "  [tg{} run {}/{}] {:.1} tok/s | rounds={} drafted={} accepted={} ({:.2} tok/verify) | draft={:.2}ms/rnd verify={:.2}ms/rnd | sha256={}",
             out_toks.len(),
             r + 1,
             runs,
@@ -289,6 +293,8 @@ fn main() -> Result<()> {
             st.drafted,
             st.accepted,
             acc_per_round,
+            if st.rounds > 0 { st.draft_secs * 1e3 / st.rounds as f64 } else { 0.0 },
+            if st.rounds > 0 { st.verify_secs * 1e3 / st.rounds as f64 } else { st.verify_secs * 1e3 / dec_toks.max(1) as f64 },
             &sha256_tokens(&out_toks)[..16]
         );
         last_toks = out_toks;
@@ -306,6 +312,8 @@ fn main() -> Result<()> {
     let _ = last_st;
 
     if verify_parity && !no_draft && temp <= 0.0 {
+        // Free the 54.5 GiB MTP runner before opening the 53 GiB plain M=1 verification runner on 96 GB GPUs!
+        drop(runner);
         let mut plain = NemoChonkCuda::open_with_device(
             &model_dir,
             eff_ctx,

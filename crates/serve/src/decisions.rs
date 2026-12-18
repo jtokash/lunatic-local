@@ -1090,7 +1090,7 @@ fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
         }
         ModelDialect::Flint => "<|assistant|><think></think>",
         ModelDialect::Qwen => "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-        ModelDialect::Mistral => "[/INST][THINK][/THINK]",
+        ModelDialect::Mistral => "[/INST]",
     }
 }
 
@@ -1487,12 +1487,52 @@ pub fn evaluate_decisions(
                 .tok
                 .encode(&q_suffix)
                 .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
-            let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
+            let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len() + 96);
             full_ids.extend_from_slice(&shared_prefix_ids);
             full_ids.extend_from_slice(&suffix_ids);
             total_input_tokens += full_ids.len();
-            eng.eval_logits(&full_ids)
-                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?
+            if dialect == ModelDialect::Mistral {
+                // Mistral 5 (`NemoChonk`) is trained exclusively with `[THINK]...[/THINK]` (even at
+                // `reasoning_effort: "low"`); advance through its short `[THINK]...[/THINK]` span and
+                // score exact calibrated token logits immediately after `[/THINK]`.
+                let id_think_o = eng.tok.special_id(crate::mistral_chat::THINK_O).unwrap_or(34);
+                let id_think_c = eng.tok.special_id(crate::mistral_chat::THINK_C).unwrap_or(35);
+                let eos = eng.tok.eos();
+                let think_cap = if eng.tok.vocab_size() < 4096 { 4 } else { 96 };
+                let mut hit_close = false;
+                let mut think_ids = Vec::with_capacity(think_cap);
+                let _ = eng.chat_tokens(&full_ids, think_cap, None, &mut |t| {
+                    if t == id_think_c {
+                        hit_close = true;
+                        think_ids.push(t);
+                        return false;
+                    }
+                    if t == eos {
+                        return false;
+                    }
+                    think_ids.push(t);
+                    true
+                });
+                if !hit_close {
+                    if !think_ids.contains(&id_think_o) {
+                        think_ids.push(id_think_o);
+                    }
+                    think_ids.push(id_think_c);
+                }
+                let hit_before = shared_prefix_ids.len();
+                full_ids.extend_from_slice(&think_ids);
+                let (l, _) = eng
+                    .eval_logits(&full_ids)
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
+                // Re-pin shared prefix when multiple questions share this state!
+                if questions.len() > 1 {
+                    let _ = eng.prime_prefix(&shared_prefix_ids);
+                }
+                (l, hit_before)
+            } else {
+                eng.eval_logits(&full_ids)
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?
+            }
         };
         total_cached_tokens += cached;
 

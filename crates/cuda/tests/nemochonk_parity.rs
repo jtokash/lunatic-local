@@ -35,7 +35,9 @@ fn nemochonk_cuda_prefill_eval_logits_and_prefix_cache_match_cpu() -> Result<()>
     let cpu_logits = cpu_nemochonk_forward_logits(dir.path(), &prompt)?;
     assert_eq!(cpu_logits.len(), cfg.vocab_size);
 
-    let mut runner = NemoChonkCuda::open(dir.path(), 128, 32, CudaOpts::fast(true))?;
+    let mut exact_opts = CudaOpts::fast(true);
+    exact_opts.disable_fp8_weights();
+    let mut runner = NemoChonkCuda::open(dir.path(), 128, 32, exact_opts)?;
     let gpu_logits = runner.eval_logits(&prompt)?;
     assert_eq!(gpu_logits.len(), cfg.vocab_size);
 

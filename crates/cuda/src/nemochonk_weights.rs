@@ -9,7 +9,8 @@
 use crate::nemochonk_config::{
     quantize_bf16_qscale_to_mxfp8_cpu, NemoBlockSpec, NemoChonkConfig, NemoFfnKind, NemoMixerKind,
 };
-use crate::runtime::{Context as CudaContext, DeviceBuffer, Stream};
+use crate::runner::CudaOpts;
+use crate::runtime::{Context as CudaContext, DeviceBuffer, Kernels, Stream};
 use crate::safetensors::{Dtype, Safetensors};
 use crate::weights::LinearWeight;
 use anyhow::{Context, Result};
@@ -145,10 +146,12 @@ fn alloc_stacked_slices(
 fn load_linear_maybe_mxfp8(
     ctx: &CudaContext,
     stream: &Stream,
+    kernels: &Kernels,
     st: &Safetensors,
     prefix: &str,
     rows: usize,
     cols: usize,
+    auto_quant_mxfp8: bool,
     total: &mut usize,
 ) -> Result<LinearWeight> {
     let w_name = format!("{prefix}.weight");
@@ -160,11 +163,17 @@ fn load_linear_maybe_mxfp8(
             .with_context(|| format!("convert {prefix} to MXFP8"))?;
         let c_buf = alloc_from_slice(ctx, stream, &codes, total)?;
         let s_buf = alloc_from_slice(ctx, stream, &scales, total)?;
-        stream.synchronize()?; // codes/scales are stack Vecs; sync before drop
+        stream.synchronize()?;
         Ok(LinearWeight::Mxfp8 {
             codes: c_buf,
             scales: s_buf,
         })
+    } else if auto_quant_mxfp8 && cols.is_multiple_of(32) {
+        let tmp = DeviceBuffer::alloc(ctx, w_bytes.len().max(16))?;
+        tmp.write_async(0, w_bytes, stream)?;
+        let lw = LinearWeight::quantize_mxfp8_from_bf16(ctx, stream, kernels, tmp, rows, cols)?;
+        *total += rows * cols + rows * (cols / 32);
+        Ok(lw)
     } else {
         Ok(LinearWeight::Bf16(alloc_from_slice(ctx, stream, w_bytes, total)?))
     }
@@ -240,9 +249,11 @@ fn load_wide_conn(
 fn load_dsa(
     ctx: &CudaContext,
     stream: &Stream,
+    kernels: &Kernels,
     st: &Safetensors,
     pfx: &str,
     cfg: &NemoChonkConfig,
+    opts: CudaOpts,
     total: &mut usize,
 ) -> Result<NemoDsaGpu> {
     let wq_p = format!("{pfx}.attention.wq");
@@ -263,10 +274,12 @@ fn load_dsa(
     let wo = load_linear_maybe_mxfp8(
         ctx,
         stream,
+        kernels,
         st,
         &format!("{pfx}.attention.wo"),
         cfg.dim,
         cfg.n_heads * cfg.head_dim,
+        opts.mxfp8_wo,
         total,
     )?;
     let q_input_norm_w = alloc_from_slice(
@@ -284,10 +297,12 @@ fn load_dsa(
     let indexer_wq_b = load_linear_maybe_mxfp8(
         ctx,
         stream,
+        kernels,
         st,
         &format!("{pfx}.attention.indexer.wq_b"),
         cfg.dsa_n_heads * cfg.dsa_head_dim,
         cfg.dim,
+        opts.fp8_dense_in,
         total,
     )?;
     let iwk = st.get(
@@ -328,9 +343,11 @@ fn load_dsa(
 fn load_latent_moe(
     ctx: &CudaContext,
     stream: &Stream,
+    kernels: &Kernels,
     st: &Safetensors,
     pfx: &str,
     cfg: &NemoChonkConfig,
+    opts: CudaOpts,
     has_wide_reader: bool,
     total: &mut usize,
 ) -> Result<NemoLatentMoEGpu> {
@@ -424,15 +441,37 @@ fn load_latent_moe(
     let routed_expert_up_proj = load_linear_maybe_mxfp8(
         ctx,
         stream,
+        kernels,
         st,
         &format!("{pfx}.routed_expert_up_proj"),
         cfg.dim,
         cfg.moe_latent_dim,
+        opts.fp8_dense_in,
         total,
     )?;
     let sh_hid = cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts;
-    let shared_w1 = load_linear_maybe_mxfp8(ctx, stream, st, &format!("{pfx}.shared_experts.w1"), sh_hid, cfg.dim, total)?;
-    let shared_w2 = load_linear_maybe_mxfp8(ctx, stream, st, &format!("{pfx}.shared_experts.w2"), cfg.dim, sh_hid, total)?;
+    let shared_w1 = load_linear_maybe_mxfp8(
+        ctx,
+        stream,
+        kernels,
+        st,
+        &format!("{pfx}.shared_experts.w1"),
+        sh_hid,
+        cfg.dim,
+        opts.fp8_dense_in,
+        total,
+    )?;
+    let shared_w2 = load_linear_maybe_mxfp8(
+        ctx,
+        stream,
+        kernels,
+        st,
+        &format!("{pfx}.shared_experts.w2"),
+        cfg.dim,
+        sh_hid,
+        opts.fp8_dense_in,
+        total,
+    )?;
 
     Ok(NemoLatentMoEGpu {
         shortcut_read_logit,
@@ -459,7 +498,14 @@ fn get_conv1d_slice<'a>(st: &'a Safetensors, name: &str, ch: usize, kw: usize) -
 }
 
 impl NemoChonkWeights {
-    pub fn load(ctx: &CudaContext, stream: &Stream, dir: &Path, cfg: &NemoChonkConfig, enable_mtp: bool) -> Result<Self> {
+    pub fn load(
+        ctx: &CudaContext,
+        stream: &Stream,
+        kernels: &Kernels,
+        dir: &Path,
+        cfg: &NemoChonkConfig,
+        opts: CudaOpts,
+    ) -> Result<Self> {
         let st = Safetensors::open_dir(dir)?;
         let mut total = 0usize;
 
@@ -473,9 +519,26 @@ impl NemoChonkWeights {
         )?;
         let final_norm_w = alloc_from_slice(ctx, stream, st.get("norm.weight", Dtype::Bf16, &[cfg.dim])?, &mut total)?;
         let lm_head = if cfg.tied_embeddings {
-            LinearWeight::Bf16(alloc_from_slice(ctx, stream, emb_bytes, &mut total)?)
+            if opts.fp8_unembed && cfg.dim.is_multiple_of(32) {
+                let tmp = DeviceBuffer::alloc(ctx, emb_bytes.len().max(16))?;
+                tmp.write_async(0, emb_bytes, stream)?;
+                total += cfg.vocab_size * (cfg.dim + cfg.dim / 32);
+                LinearWeight::quantize_mxfp8_from_bf16(ctx, stream, kernels, tmp, cfg.vocab_size, cfg.dim)?
+            } else {
+                LinearWeight::Bf16(alloc_from_slice(ctx, stream, emb_bytes, &mut total)?)
+            }
         } else {
-            load_linear_maybe_mxfp8(ctx, stream, &st, "output", cfg.vocab_size, cfg.dim, &mut total)?
+            load_linear_maybe_mxfp8(
+                ctx,
+                stream,
+                kernels,
+                &st,
+                "output",
+                cfg.vocab_size,
+                cfg.dim,
+                opts.fp8_unembed,
+                &mut total,
+            )?
         };
 
         let mut blocks = Vec::with_capacity(cfg.blocks.len());
@@ -500,12 +563,25 @@ impl NemoChonkWeights {
                         Dtype::Bf16,
                         &[cfg.gdp_v_heads * cfg.gdp_num_householder, cfg.dim],
                     )?;
-                    let w_proj_all = LinearWeight::Bf16(alloc_stacked_slices(
-                        ctx,
-                        stream,
-                        &[wq, wk, wv, wg, wd, wb],
-                        &mut total,
-                    )?);
+                    let proj_rows = cfg.gdp_q_dim()
+                        + cfg.gdp_k_dim()
+                        + cfg.gdp_v_dim()
+                        + cfg.gdp_o_dim()
+                        + cfg.gdp_v_heads
+                        + cfg.gdp_v_heads * cfg.gdp_num_householder;
+                    let w_proj_all = if opts.fp8_dense_in && cfg.dim.is_multiple_of(32) {
+                        let mut dummy_tot = 0usize;
+                        let tmp = alloc_stacked_slices(ctx, stream, &[wq, wk, wv, wg, wd, wb], &mut dummy_tot)?;
+                        total += proj_rows * (cfg.dim + cfg.dim / 32);
+                        LinearWeight::quantize_mxfp8_from_bf16(ctx, stream, kernels, tmp, proj_rows, cfg.dim)?
+                    } else {
+                        LinearWeight::Bf16(alloc_stacked_slices(
+                            ctx,
+                            stream,
+                            &[wq, wk, wv, wg, wd, wb],
+                            &mut total,
+                        )?)
+                    };
                     let qc = get_conv1d_slice(&st, &format!("{mpfx}.attention.q_conv1d.weight"), cfg.gdp_q_dim(), cfg.gdp_conv_kernel)?;
                     let kc = get_conv1d_slice(&st, &format!("{mpfx}.attention.k_conv1d.weight"), cfg.gdp_k_dim(), cfg.gdp_conv_kernel)?;
                     let vc = get_conv1d_slice(&st, &format!("{mpfx}.attention.v_conv1d.weight"), cfg.gdp_v_dim(), cfg.gdp_conv_kernel)?;
@@ -531,10 +607,12 @@ impl NemoChonkWeights {
                     let wo = load_linear_maybe_mxfp8(
                         ctx,
                         stream,
+                        kernels,
                         &st,
                         &format!("{mpfx}.attention.wo"),
                         cfg.dim,
                         cfg.gdp_o_dim(),
+                        opts.mxfp8_wo,
                         &mut total,
                     )?;
                     NemoMixerGpu::Gdp(NemoGdpGpu {
@@ -546,7 +624,9 @@ impl NemoChonkWeights {
                         wo,
                     })
                 }
-                NemoMixerKind::Dsa { .. } => NemoMixerGpu::Dsa(load_dsa(ctx, stream, &st, &mpfx, cfg, &mut total)?),
+                NemoMixerKind::Dsa { .. } => {
+                    NemoMixerGpu::Dsa(load_dsa(ctx, stream, kernels, &st, &mpfx, cfg, opts, &mut total)?)
+                }
             };
 
             let ffn = if let Some(flid) = spec.consolidated_ffn_layer_id() {
@@ -563,19 +643,23 @@ impl NemoChonkWeights {
                         let w1 = load_linear_maybe_mxfp8(
                             ctx,
                             stream,
+                            kernels,
                             &st,
                             &format!("{fpfx}.ffn.ffn.w1"),
                             cfg.hidden_dim,
                             cfg.dim,
+                            opts.fp8_dense_in,
                             &mut total,
                         )?;
                         let w2 = load_linear_maybe_mxfp8(
                             ctx,
                             stream,
+                            kernels,
                             &st,
                             &format!("{fpfx}.ffn.ffn.w2"),
                             cfg.dim,
                             cfg.hidden_dim,
+                            opts.fp8_dense_in,
                             &mut total,
                         )?;
                         NemoFfnGpu::Dense {
@@ -587,7 +671,7 @@ impl NemoChonkWeights {
                     NemoFfnKind::LatentMoE => NemoFfnGpu::LatentMoE {
                         norm_w,
                         conn,
-                        moe: load_latent_moe(ctx, stream, &st, &fpfx, cfg, true, &mut total)?,
+                        moe: load_latent_moe(ctx, stream, kernels, &st, &fpfx, cfg, opts, true, &mut total)?,
                     },
                     NemoFfnKind::None => unreachable!(),
                 }
@@ -606,24 +690,34 @@ impl NemoChonkWeights {
             });
         }
 
-        let mtp = if enable_mtp && cfg.mtp_n_layers > 0 && st.has("mtp_linear.weight") {
+        let mtp = if opts.load_mtp && cfg.mtp_n_layers > 0 && st.has("mtp_linear.weight") {
             let norm_e_w = alloc_from_slice(ctx, stream, st.get("mtp_norm_e.weight", Dtype::Bf16, &[cfg.dim])?, &mut total)?;
             let norm_h_w = alloc_from_slice(ctx, stream, st.get("mtp_norm_h.weight", Dtype::Bf16, &[cfg.dim])?, &mut total)?;
-            let mtp_linear = load_linear_maybe_mxfp8(ctx, stream, &st, "mtp_linear", cfg.dim, cfg.dim * 2, &mut total)?;
+            let mtp_linear = load_linear_maybe_mxfp8(
+                ctx,
+                stream,
+                kernels,
+                &st,
+                "mtp_linear",
+                cfg.dim,
+                cfg.dim * 2,
+                opts.fp8_mtp,
+                &mut total,
+            )?;
             let attn_norm_w = alloc_from_slice(
                 ctx,
                 stream,
                 st.get("mtp_layers.0.attention_norm.weight", Dtype::Bf16, &[cfg.dim])?,
                 &mut total,
             )?;
-            let dsa = load_dsa(ctx, stream, &st, "mtp_layers.0", cfg, &mut total)?;
+            let dsa = load_dsa(ctx, stream, kernels, &st, "mtp_layers.0", cfg, opts, &mut total)?;
             let ffn_norm_w = alloc_from_slice(
                 ctx,
                 stream,
                 st.get("mtp_layers.0.ffn_norm.weight", Dtype::Bf16, &[cfg.dim])?,
                 &mut total,
             )?;
-            let moe = load_latent_moe(ctx, stream, &st, "mtp_layers.0", cfg, false, &mut total)?;
+            let moe = load_latent_moe(ctx, stream, kernels, &st, "mtp_layers.0", cfg, opts, false, &mut total)?;
             let final_norm_w = alloc_from_slice(ctx, stream, st.get("mtp_norm.weight", Dtype::Bf16, &[cfg.dim])?, &mut total)?;
             stream.synchronize()?;
             Some(NemoMtpGpu {

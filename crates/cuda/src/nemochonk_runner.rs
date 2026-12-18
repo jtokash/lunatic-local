@@ -165,6 +165,7 @@ struct NemoWorkspace {
     // GDP workspace
     gdp_proj: DeviceBuffer,      // bf16 [max_batch, gdp_proj_stride]
     gdp_qkv_conv: DeviceBuffer,  // bf16 [max_batch, gdp_conv_dim]
+    gdp_o_raw: DeviceBuffer,     // f32  [max_batch, gdp_o_dim]
     gdp_o: DeviceBuffer,         // bf16 [max_batch, gdp_o_dim]
     // DSA workspace
     dsa_qkv: DeviceBuffer,       // bf16 [max_batch, (n_heads + 2) * hd]
@@ -190,12 +191,17 @@ struct NemoWorkspace {
     moe_sorted: DeviceBuffer,    // i32  [max_batch * top_k]
     moe_tiles: DeviceBuffer,     // int2 [max_batch * top_k + E]
     moe_ntiles: DeviceBuffer,    // i32  [1]
+    moe_uniq_eids: DeviceBuffer, // i32  [64]
+    moe_uniq_cnts: DeviceBuffer, // i32  [64]
+    moe_uniq_pairs: DeviceBuffer,// i32  [64 * 4]
+    moe_nuniq: DeviceBuffer,     // i32  [1]
     // MXFP8 prefill dynamic-quant scratch (separate for main & moe streams)
     mxfp8_q_main: DeviceBuffer,
     mxfp8_s_main: DeviceBuffer,
     mxfp8_q_moe: DeviceBuffer,
     mxfp8_s_moe: DeviceBuffer,
     // MTP workspace
+    d_mtp_pos: DeviceBuffer,     // i32 [1]
     mtp_cat: DeviceBuffer,       // bf16 [max_batch, 2 * dim]
     mtp_res: DeviceBuffer,       // bf16 [max_batch, dim]
     mtp_prev_h: DeviceBuffer,    // bf16 [dim] (last verified target normed hidden state)
@@ -235,7 +241,12 @@ pub struct NemoChonkCuda {
     pos: usize,
     mtp_pos: usize,
     has_prev_h: bool,
-    m1_graph: Option<CapturedDecodeGraph>,
+    m_graphs: [Option<CapturedDecodeGraph>; MAX_SPEC_W],
+    mtp_step_graph: Option<CapturedDecodeGraph>,
+    mtp_draft_vocab: usize,
+    fixed_mtp_depth: Option<usize>,
+    adaptive_mtp: bool,
+    primed_prefix_len: Option<usize>,
     prefix_cache: Option<NemoPrefixEntry>,
     last_hit: usize,
     last_stats: CudaSpecStats,
@@ -276,7 +287,7 @@ impl NemoChonkCuda {
         let max_ctx = max_ctx.max(64).min(cfg.max_position_embeddings);
         let chunk_size = chunk_size.max(16).min(max_ctx).max(MAX_SPEC_W);
 
-        let weights = NemoChonkWeights::load(&ctx, &stream_main, dir, &cfg, opts.load_mtp)
+        let weights = NemoChonkWeights::load(&ctx, &stream_main, &kernels, dir, &cfg, opts)
             .with_context(|| format!("load NemoChonk weights from {}", dir.display()))?;
 
         // Allocate 32 GDP state slots (`25.2 MiB` + `3.1 MiB` conv + `3x` speculative checkpoints)
@@ -339,6 +350,18 @@ impl NemoChonkCuda {
 
         let allow_overlap = !is_integrated && !env_flag("LUNATIC_NO_MOE_OVERLAP");
         let allow_cuda_graph = !env_flag("LUNATIC_NO_CUDA_GRAPH");
+        // Tekken v15 orders BPE tokens 1000..262143 strictly by merge frequency rank; rows 0..65536
+        // hold all 1000 control tokens + top 64536 BPE merges (`4x` faster MTP draft argmax!).
+        let mtp_draft_vocab = if env_flag("LUNATIC_MTP_FULL_VOCAB") {
+            cfg.vocab_size
+        } else {
+            cfg.vocab_size.min(65_536)
+        };
+        let fixed_mtp_depth = std::env::var("LUNATIC_MTP_DEPTH")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&d| (1..=3).contains(&d));
+        let adaptive_mtp = opts.adaptive_spec && fixed_mtp_depth.is_none();
 
         Ok(Self {
             ctx,
@@ -362,7 +385,12 @@ impl NemoChonkCuda {
             pos: 0,
             mtp_pos: 0,
             has_prev_h: false,
-            m1_graph: None,
+            m_graphs: [None, None, None, None],
+            mtp_step_graph: None,
+            mtp_draft_vocab,
+            fixed_mtp_depth,
+            adaptive_mtp,
+            primed_prefix_len: None,
             prefix_cache: None,
             last_hit: 0,
             last_stats: CudaSpecStats::default(),
@@ -411,6 +439,7 @@ impl NemoChonkCuda {
             normed_out: a(max_batch * dim * 2)?,
             gdp_proj: a(max_batch * gdp_proj_stride.max(1) * 2)?,
             gdp_qkv_conv: a(max_batch * cfg.gdp_conv_dim().max(1) * 2)?,
+            gdp_o_raw: a(max_batch * cfg.gdp_o_dim().max(1) * 4)?,
             gdp_o: a(max_batch * cfg.gdp_o_dim().max(1) * 2)?,
             dsa_qkv: a(max_batch * qkv_stride * 2)?,
             dsa_q_in: a(max_batch * dim * 2)?,
@@ -433,10 +462,15 @@ impl NemoChonkCuda {
             moe_sorted: a(max_pairs * 4)?,
             moe_tiles: a((max_pairs + cfg.moe_num_experts + 4) * 8)?,
             moe_ntiles: a(16)?,
+            moe_uniq_eids: a(64 * 4)?,
+            moe_uniq_cnts: a(64 * 4)?,
+            moe_uniq_pairs: a(64 * 4 * 4)?,
+            moe_nuniq: a(16)?,
             mxfp8_q_main: a(max_batch * max_k_mxfp8)?,
             mxfp8_s_main: a(max_batch * (max_k_mxfp8 / 32).max(1))?,
             mxfp8_q_moe: a(max_batch * max_k_mxfp8)?,
             mxfp8_s_moe: a(max_batch * (max_k_mxfp8 / 32).max(1))?,
+            d_mtp_pos: a(16)?,
             mtp_cat: a(max_batch * 2 * dim * 2)?,
             mtp_res: a(max_batch * dim * 2)?,
             mtp_prev_h: a(dim * 2)?,
@@ -481,11 +515,17 @@ impl NemoChonkCuda {
         self.last_hit
     }
 
+    pub fn set_mtp_depth(&mut self, depth: Option<usize>) {
+        self.fixed_mtp_depth = depth.filter(|&d| (1..=3).contains(&d));
+        self.adaptive_mtp = self.fixed_mtp_depth.is_none() && !env_flag("INK_NO_ADAPTIVE_SPEC");
+    }
+
     pub fn last_spec_stats(&self) -> CudaSpecStats {
         self.last_stats
     }
 
     pub fn clear_prefix_cache(&mut self) {
+        self.primed_prefix_len = None;
         self.prefix_cache = None;
         self.last_hit = 0;
     }
@@ -596,6 +636,7 @@ impl NemoChonkCuda {
             dt_bias: gdp.dt_bias.ptr(),
             o_norm_w: gdp.o_norm_w.ptr(),
             gdp_state: slot.state.ptr(),
+            o_raw_f32: self.ws.gdp_o_raw.ptr(),
             out: self.ws.gdp_o.ptr(),
             state_ckpts: if save_spec_ckpts && m > 1 { slot.state_ckpts.ptr() } else { 0 },
             num_tokens: m as i32,
@@ -606,7 +647,12 @@ impl NemoChonkCuda {
         unsafe {
             self.kernels.launch(
                 "nc_gdp_h3_recur",
-                &LaunchConfig::new([self.cfg.gdp_v_heads as u32, 1, 1], [128, 1, 1], &self.stream_main),
+                &LaunchConfig::new([self.cfg.gdp_v_heads as u32, 4, 1], [32, 1, 1], &self.stream_main),
+                &mut r_args,
+            )?;
+            self.kernels.launch(
+                "nc_gdp_gated_rmsnorm",
+                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
                 &mut r_args,
             )?;
         }
@@ -816,7 +862,7 @@ impl NemoChonkCuda {
             )?;
         }
 
-        if m <= 8 {
+        if m <= 8 && !env_flag("LUNATIC_MOE_DEDUP") {
             let mut m1 = NcMoeMxfp4Args {
                 inp_f32: self.ws.moe_z.ptr(),
                 weights_u8: moe.experts_w1.ptr(),
@@ -865,8 +911,74 @@ impl NemoChonkCuda {
                     &mut m2,
                 )?;
             }
+        } else if m <= 4 {
+            // Expert-deduplicated `M = 2..4` verify / MTP-refresh path: streams each unique active
+            // expert's `3.19 MiB` MXFP4 weight matrix from GDDR7 ONCE across all 1..4 tokens!
+            let total_pairs = m * top_k;
+            let mut db = NcMoeDedupBuildArgs {
+                top_ids: self.ws.moe_top_ids.ptr(),
+                unique_eids: self.ws.moe_uniq_eids.ptr(),
+                unique_cnts: self.ws.moe_uniq_cnts.ptr(),
+                unique_pairs: self.ws.moe_uniq_pairs.ptr(),
+                num_unique: self.ws.moe_nuniq.ptr(),
+                total_pairs: total_pairs as i32,
+                _pad: 0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "nc_moe_pack_unique_experts",
+                    &LaunchConfig::new([1, 1, 1], [32, 1, 1], stream),
+                    &mut db,
+                )?;
+            }
+            let mut m1 = NcMoeMxfp4DedupArgs {
+                inp_f32: self.ws.moe_z.ptr(),
+                weights_u8: moe.experts_w1.ptr(),
+                scales_u8: moe.experts_w1_scale.ptr(),
+                unique_eids: self.ws.moe_uniq_eids.ptr(),
+                unique_cnts: self.ws.moe_uniq_cnts.ptr(),
+                unique_pairs: self.ws.moe_uniq_pairs.ptr(),
+                num_unique_ptr: self.ws.moe_nuniq.ptr(),
+                out_f32: self.ws.moe_inter.ptr(),
+                top_k: top_k as i32,
+                out_dim: hid as i32,
+                in_dim: lat as i32,
+                is_w1: 1,
+                clamp_scale: self.cfg.clamp_scale,
+                _pad: 0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "nc_moe_mxfp4_verify_dedup",
+                    &LaunchConfig::new([(hid as u32).div_ceil(16), total_pairs as u32, 1], [128, 1, 1], stream),
+                    &mut m1,
+                )?;
+            }
+            let mut m2 = NcMoeMxfp4DedupArgs {
+                inp_f32: self.ws.moe_inter.ptr(),
+                weights_u8: moe.experts_w2.ptr(),
+                scales_u8: moe.experts_w2_scale.ptr(),
+                unique_eids: self.ws.moe_uniq_eids.ptr(),
+                unique_cnts: self.ws.moe_uniq_cnts.ptr(),
+                unique_pairs: self.ws.moe_uniq_pairs.ptr(),
+                num_unique_ptr: self.ws.moe_nuniq.ptr(),
+                out_f32: self.ws.moe_partials.ptr(),
+                top_k: top_k as i32,
+                out_dim: lat as i32,
+                in_dim: hid as i32,
+                is_w1: 0,
+                clamp_scale: self.cfg.clamp_scale,
+                _pad: 0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "nc_moe_mxfp4_verify_dedup",
+                    &LaunchConfig::new([(lat as u32).div_ceil(16), total_pairs as u32, 1], [128, 1, 1], stream),
+                    &mut m2,
+                )?;
+            }
         } else {
-            let max_tiles = m * top_k + e_cnt;
+            let max_tiles = (m * top_k).div_ceil(16) + e_cnt;
             let mut gb = NcMoeGroupBuildArgs {
                 top_ids: self.ws.moe_top_ids.ptr(),
                 expert_offsets: self.ws.moe_offsets.ptr(),
@@ -1249,8 +1361,7 @@ impl NemoChonkCuda {
     // Depth-3 MTP (`mtp_layers.0`) Forward Pass
     // ========================================================================
 
-    /// Runs `mtp_layers.0` on `m` `(token_id, prev_normed_hidden)` pairs at MTP KV-cache slot `base_pos`,
-    /// writing post-`mtp_norm` hidden states `[m, dim]` into `out_h_ptr`.
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_mtp_forward(
         &self,
         mtp: &NemoMtpGpu,
@@ -1261,6 +1372,8 @@ impl NemoChonkCuda {
         out_h_ptr: u64,
         m: usize,
         base_pos: usize,
+        pos_ptr: u64,
+        max_seq_override: usize,
     ) -> Result<()> {
         let mut fc = NcMtpFuseNormCatArgs {
             tok_ids: tok_ids_ptr,
@@ -1334,7 +1447,11 @@ impl NemoChonkCuda {
             self.ev_join.record(&self.stream_moe)?;
         }
 
-        let max_seq = (base_pos + m).max(1);
+        let max_seq = if max_seq_override > 0 {
+            max_seq_override
+        } else {
+            (base_pos + m).max(1)
+        };
         self.launch_dsa_mixer(
             &mtp.dsa,
             mtp_cache,
@@ -1342,7 +1459,7 @@ impl NemoChonkCuda {
             self.ws.mixer_out.ptr(),
             m,
             base_pos,
-            0,
+            pos_ptr,
             max_seq,
             self.cfg.mtp_dsa_topk,
         )?;
@@ -1413,12 +1530,13 @@ impl NemoChonkCuda {
     // LM-Head Argmax / Seeded T > 0 Sampling & GDP Checkpoint Rollback
     // ========================================================================
 
-    fn enqueue_select_tokens(
+    fn enqueue_select_tokens_vocab(
         &self,
         h_ptr: u64,
         out_tok_ptr: u64,
         m: usize,
         base_pos: usize,
+        vocab_cap: usize,
         sample: Option<(&CudaSampleCfg, u64)>,
     ) -> Result<()> {
         let greedy = sample.is_none_or(|(s, _)| s.temp <= 0.0);
@@ -1430,10 +1548,10 @@ impl NemoChonkCuda {
                 self.ws.argmax_scratch.ptr(),
                 out_tok_ptr,
                 m,
-                self.cfg.vocab_size,
+                vocab_cap,
                 self.cfg.dim,
                 0.0,
-                self.cfg.vocab_size,
+                vocab_cap,
             );
         }
 
@@ -1488,6 +1606,17 @@ impl NemoChonkCuda {
                 &mut sa,
             )
         }
+    }
+
+    fn enqueue_select_tokens(
+        &self,
+        h_ptr: u64,
+        out_tok_ptr: u64,
+        m: usize,
+        base_pos: usize,
+        sample: Option<(&CudaSampleCfg, u64)>,
+    ) -> Result<()> {
+        self.enqueue_select_tokens_vocab(h_ptr, out_tok_ptr, m, base_pos, self.cfg.vocab_size, sample)
     }
 
     /// Restore all 32 `GDP` states to the exact post-token `ckpt_idx` (`0..W-1`) snapshot via async `DtoD`!
@@ -1563,7 +1692,9 @@ impl NemoChonkCuda {
         if prefix.is_empty() {
             return Ok(0);
         }
+        self.primed_prefix_len = None;
         let _ = self.prefill_internal(prefix, None, true)?;
+        self.primed_prefix_len = Some(prefix.len());
         Ok(prefix.len())
     }
 
@@ -1634,6 +1765,8 @@ impl NemoChonkCuda {
                     self.ws.mtp_step_h.ptr(),
                     1,
                     start - 1,
+                    0,
+                    0,
                 )?;
                 self.mtp_pos = start;
             }
@@ -1668,6 +1801,8 @@ impl NemoChonkCuda {
                         self.ws.mtp_step_h.ptr(),
                         mtp_m,
                         cur,
+                        0,
+                        0,
                     )?;
                     self.mtp_pos = cur + mtp_m;
                 }
@@ -1706,7 +1841,11 @@ impl NemoChonkCuda {
     }
 
     pub fn eval_logits(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
-        let _ = self.prefill_internal(prompt, None, true)?;
+        // Keep a pinned `prime_prefix` intact across multi-question `/v1/systemone` & `/v1/decisions` evaluations!
+        let keep_primed = self
+            .primed_prefix_len
+            .is_some_and(|plen| plen < prompt.len() && self.prefix_cache.as_ref().is_some_and(|e| prompt.starts_with(&e.tokens)));
+        let _ = self.prefill_internal(prompt, None, !keep_primed)?;
         self.weights.lm_head.as_ref().gemm_f32_ex(
             &self.kernels,
             &self.stream_main,
@@ -1742,7 +1881,7 @@ impl NemoChonkCuda {
             .write_async(0, bytemuck::cast_slice(&pos_arr), &self.stream_main)?;
 
         if greedy && self.allow_cuda_graph && self.cfg.dim >= 128 && self.cfg.dim.is_multiple_of(128) {
-            let need_capture = self.m1_graph.as_ref().is_none_or(|g| g.seq_bucket != seq_bucket);
+            let need_capture = self.m_graphs[0].as_ref().is_none_or(|g| g.seq_bucket != seq_bucket);
             if need_capture {
                 self.stream_main.synchronize()?;
                 let cap = Graph::begin_capture_relaxed(&self.stream_main)?;
@@ -1751,9 +1890,9 @@ impl NemoChonkCuda {
                 let graph = cap.end()?;
                 let exec = graph.instantiate(0)?;
                 exec.upload(&self.stream_main)?;
-                self.m1_graph = Some(CapturedDecodeGraph { seq_bucket, exec });
+                self.m_graphs[0] = Some(CapturedDecodeGraph { seq_bucket, exec });
             }
-            self.m1_graph.as_ref().unwrap().exec.launch(&self.stream_main)?;
+            self.m_graphs[0].as_ref().unwrap().exec.launch(&self.stream_main)?;
         } else {
             self.enqueue_trunk_forward(1, self.pos, false, self.pos + 1, false)?;
             self.enqueue_select_tokens(
@@ -1814,51 +1953,127 @@ impl NemoChonkCuda {
             self.ws.mtp_prev_h.ptr()
         };
         let d1_base = self.pos - 1 - n_ref;
-        self.enqueue_mtp_forward(
-            mtp,
-            mcache,
-            self.ws.tok_ids.ptr(),
-            0,
-            h_in_ptr,
-            self.ws.mtp_step_h.ptr(),
-            m_d1,
-            d1_base,
-        )?;
-        self.mtp_pos = self.pos; // Slots `0 .. pos - 1` now hold 100% ground-truth teacher-forced KV!
-
-        let d1_h_ptr = self.ws.mtp_step_h.ptr() + ((m_d1 - 1) * dim_bytes) as u64;
-        self.enqueue_select_tokens(d1_h_ptr, self.ws.out_toks.ptr(), 1, self.pos, None)?;
-
-        // Depth 2 & Depth 3 chain on GPU using `ws.out_toks[d - 1]` (`tok_ids = ws.out_toks.ptr()`, `tok_slot = d - 1`) — ZERO host sync between depths 1, 2, and 3!
-        let mut prev_h_ptr = d1_h_ptr;
-        for d in 1..depth {
-            let next_h_ptr = self.ws.mtp_step_h.ptr() + ((m_d1 - 1 + d) % self.ws.max_batch * dim_bytes) as u64;
-            copy_dtod_async(self.ws.mtp_prev_h.ptr(), prev_h_ptr, dim_bytes, &self.stream_main)?;
+        let seq_bucket = ((self.pos + depth).div_ceil(GRAPH_SEQ_BUCKET) * GRAPH_SEQ_BUCKET).min(self.max_ctx);
+        let can_graph_mtp = self.allow_cuda_graph && self.cfg.dim >= 128 && self.cfg.dim.is_multiple_of(128);
+        if can_graph_mtp && self.mtp_step_graph.as_ref().is_none_or(|g| g.seq_bucket != seq_bucket) {
+            self.stream_main.synchronize()?;
+            let cap = Graph::begin_capture_relaxed(&self.stream_main)?;
             self.enqueue_mtp_forward(
                 mtp,
                 mcache,
-                self.ws.out_toks.ptr(),
-                (d - 1) as i32,
+                self.ws.tok_ids.ptr(),
+                0,
                 self.ws.mtp_prev_h.ptr(),
-                next_h_ptr,
+                self.ws.mtp_step_h.ptr(),
                 1,
-                self.pos - 1 + d,
+                0,
+                self.ws.d_mtp_pos.ptr(),
+                seq_bucket,
             )?;
-            self.enqueue_select_tokens(
-                next_h_ptr,
-                self.ws.out_toks.ptr() + (d * 4) as u64,
+            self.enqueue_select_tokens_vocab(
+                self.ws.mtp_step_h.ptr(),
+                self.ws.out_toks.ptr(),
                 1,
-                self.pos + d,
+                0,
+                self.mtp_draft_vocab,
                 None,
             )?;
-            prev_h_ptr = next_h_ptr;
+            let graph = cap.end()?;
+            let exec = graph.instantiate(0)?;
+            exec.upload(&self.stream_main)?;
+            self.mtp_step_graph = Some(CapturedDecodeGraph { seq_bucket, exec });
+        }
+
+        let mut prev_h_ptr: u64;
+        if m_d1 == 1 && can_graph_mtp {
+            let p_arr = [d1_base as i32];
+            self.ws
+                .d_mtp_pos
+                .write_async(0, bytemuck::cast_slice(&p_arr), &self.stream_main)?;
+            self.mtp_step_graph.as_ref().unwrap().exec.launch(&self.stream_main)?;
+            prev_h_ptr = self.ws.mtp_step_h.ptr();
+        } else {
+            self.enqueue_mtp_forward(
+                mtp,
+                mcache,
+                self.ws.tok_ids.ptr(),
+                0,
+                h_in_ptr,
+                self.ws.mtp_step_h.ptr(),
+                m_d1,
+                d1_base,
+                0,
+                0,
+            )?;
+            let d1_h_ptr = self.ws.mtp_step_h.ptr() + ((m_d1 - 1) * dim_bytes) as u64;
+            self.enqueue_select_tokens_vocab(d1_h_ptr, self.ws.out_toks.ptr(), 1, self.pos, self.mtp_draft_vocab, None)?;
+            prev_h_ptr = d1_h_ptr;
+        }
+        self.mtp_pos = self.pos;
+
+        if can_graph_mtp {
+            // Stash depth-1 draft token at `out_toks[MAX_SPEC_W]` so `mtp_step_graph` can reuse `out_toks[0]`
+            copy_dtod_async(
+                self.ws.out_toks.ptr() + (MAX_SPEC_W * 4) as u64,
+                self.ws.out_toks.ptr(),
+                4,
+                &self.stream_main,
+            )?;
+        }
+
+        for d in 1..depth {
+            copy_dtod_async(self.ws.mtp_prev_h.ptr(), prev_h_ptr, dim_bytes, &self.stream_main)?;
+            if can_graph_mtp {
+                copy_dtod_async(
+                    self.ws.tok_ids.ptr(),
+                    self.ws.out_toks.ptr() + ((MAX_SPEC_W + d - 1) * 4) as u64,
+                    4,
+                    &self.stream_main,
+                )?;
+                let p_arr = [(self.pos - 1 + d) as i32];
+                self.ws
+                    .d_mtp_pos
+                    .write_async(0, bytemuck::cast_slice(&p_arr), &self.stream_main)?;
+                self.mtp_step_graph.as_ref().unwrap().exec.launch(&self.stream_main)?;
+                copy_dtod_async(
+                    self.ws.out_toks.ptr() + ((MAX_SPEC_W + d) * 4) as u64,
+                    self.ws.out_toks.ptr(),
+                    4,
+                    &self.stream_main,
+                )?;
+                prev_h_ptr = self.ws.mtp_step_h.ptr();
+            } else {
+                let next_h_ptr = self.ws.mtp_step_h.ptr() + ((m_d1 - 1 + d) % self.ws.max_batch * dim_bytes) as u64;
+                self.enqueue_mtp_forward(
+                    mtp,
+                    mcache,
+                    self.ws.out_toks.ptr(),
+                    (d - 1) as i32,
+                    self.ws.mtp_prev_h.ptr(),
+                    next_h_ptr,
+                    1,
+                    self.pos - 1 + d,
+                    0,
+                    0,
+                )?;
+                self.enqueue_select_tokens_vocab(
+                    next_h_ptr,
+                    self.ws.out_toks.ptr() + (d * 4) as u64,
+                    1,
+                    self.pos + d,
+                    self.mtp_draft_vocab,
+                    None,
+                )?;
+                prev_h_ptr = next_h_ptr;
+            }
         }
 
         self.stream_main.synchronize()?;
         let mut raw = [0i32; MAX_SPEC_W];
+        let read_off = if can_graph_mtp { MAX_SPEC_W * 4 } else { 0 };
         self.ws
             .out_toks
-            .read(0, bytemuck::cast_slice_mut(&mut raw[..depth]))?;
+            .read(read_off, bytemuck::cast_slice_mut(&mut raw[..depth]))?;
         Ok(raw[..depth].iter().map(|&t| t as u32).collect())
     }
 
@@ -1876,18 +2091,45 @@ impl NemoChonkCuda {
         for (i, &d) in drafts.iter().enumerate() {
             batch[1 + i] = d as i32;
         }
+        let pos_arr = [self.pos as i32];
         self.ws
             .tok_ids
             .write_async(0, bytemuck::cast_slice(&batch[..w]), &self.stream_main)?;
+        self.ws
+            .d_pos
+            .write_async(0, bytemuck::cast_slice(&pos_arr), &self.stream_main)?;
 
-        self.enqueue_trunk_forward(w, self.pos, false, self.pos + w, true)?;
-        self.enqueue_select_tokens(
-            self.ws.normed_out.ptr(),
-            self.ws.out_toks.ptr(),
-            w,
-            self.pos,
-            sample,
-        )?;
+        let greedy = sample.is_none_or(|(s, _)| s.temp <= 0.0);
+        if (1..=MAX_SPEC_W).contains(&w)
+            && greedy
+            && self.allow_cuda_graph
+            && self.cfg.dim >= 128
+            && self.cfg.dim.is_multiple_of(128)
+        {
+            let g_slot = w - 1;
+            let seq_bucket = ((self.pos + w).div_ceil(GRAPH_SEQ_BUCKET) * GRAPH_SEQ_BUCKET).min(self.max_ctx);
+            let need_capture = self.m_graphs[g_slot].as_ref().is_none_or(|g| g.seq_bucket != seq_bucket);
+            if need_capture {
+                self.stream_main.synchronize()?;
+                let cap = Graph::begin_capture_relaxed(&self.stream_main)?;
+                self.enqueue_trunk_forward(w, 0, true, seq_bucket, w > 1)?;
+                self.enqueue_select_tokens(self.ws.normed_out.ptr(), self.ws.out_toks.ptr(), w, 0, None)?;
+                let graph = cap.end()?;
+                let exec = graph.instantiate(0)?;
+                exec.upload(&self.stream_main)?;
+                self.m_graphs[g_slot] = Some(CapturedDecodeGraph { seq_bucket, exec });
+            }
+            self.m_graphs[g_slot].as_ref().unwrap().exec.launch(&self.stream_main)?;
+        } else {
+            self.enqueue_trunk_forward(w, self.pos, false, self.pos + w, true)?;
+            self.enqueue_select_tokens(
+                self.ws.normed_out.ptr(),
+                self.ws.out_toks.ptr(),
+                w,
+                self.pos,
+                sample,
+            )?;
+        }
         self.stream_main.synchronize()?;
 
         let mut target = [0i32; MAX_SPEC_W];
@@ -1978,20 +2220,26 @@ impl NemoChonkCuda {
         let mut pending_mtp_refresh: Vec<u32> = Vec::new();
         let use_mtp = self.weights.mtp.is_some();
         let has_pred = prediction_tokens.is_some_and(|p| !p.is_empty());
+        // On 512-expert MoE (`3.19 MiB/expert x 28`), adaptive MTP starts at depth 2 (`M = 3`) and
+        // promotes to depth 3 (`M = 4`) when rolling draft acceptance EMA >= 1.45 (demoting below 1.25).
+        let mut ema_acc: f32 = 0.8;
+        let mut cur_mtp_depth: usize = self
+            .fixed_mtp_depth
+            .unwrap_or(if self.adaptive_mtp && self.cfg.moe_num_experts >= 128 { 2 } else { self.cfg.mtp_depth });
 
         while emitted < max_new && self.pos < self.max_ctx {
             let max_draft = crate::host::max_burst_draft_tokens(emitted, max_new, self.pos, self.max_ctx);
 
             if max_draft > 0 && (use_mtp || has_pred) {
                 let t_d = std::time::Instant::now();
-                // Prefer n-gram prediction hit first when `"prediction"` was supplied, else Depth-3 MTP!
                 let mut drafts = if has_pred {
                     self.suffix.propose(cur_tok, max_draft)
                 } else {
                     Vec::new()
                 };
                 let used_mtp = if drafts.is_empty() && use_mtp {
-                    drafts = self.draft_mtp_tokens(cur_tok, max_draft, &pending_mtp_refresh)?;
+                    let eff_d = max_draft.min(cur_mtp_depth);
+                    drafts = self.draft_mtp_tokens(cur_tok, eff_d, &pending_mtp_refresh)?;
                     pending_mtp_refresh.clear();
                     true
                 } else {
@@ -2006,6 +2254,18 @@ impl NemoChonkCuda {
                     let (committed, n_acc) = self.verify_spec_batch(cur_tok, &drafts, sample)?;
                     stats.verify_secs += t_v.elapsed().as_secs_f64();
                     stats.accepted += n_acc;
+                    if used_mtp && self.adaptive_mtp && self.cfg.moe_num_experts >= 128 {
+                        ema_acc = 0.8 * ema_acc + 0.2 * (n_acc as f32);
+                        if cur_mtp_depth == 1 && ema_acc >= 0.68 {
+                            cur_mtp_depth = 2.min(self.cfg.mtp_depth);
+                        } else if cur_mtp_depth == 2 && ema_acc >= 1.55 {
+                            cur_mtp_depth = 3.min(self.cfg.mtp_depth);
+                        } else if cur_mtp_depth == 3 && ema_acc < 1.35 {
+                            cur_mtp_depth = 2;
+                        } else if cur_mtp_depth == 2 && ema_acc < 0.58 {
+                            cur_mtp_depth = 1;
+                        }
+                    }
 
                     self.suffix.ingest(&[cur_tok]);
                     if n_acc > 0 {
