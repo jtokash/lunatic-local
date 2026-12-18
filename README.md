@@ -545,27 +545,38 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 
 ### Speech to text on AMD RDNA 3.5 (Vulkan)
 
-`lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full and NVIDIA Nemotron 3.5 ASR Streaming 0.6B on Linux with RADV, Wave32 and 16×16×16 FP16 cooperative matrices with FP32 accumulation. Tested on Radeon 890M (`gfx1150`); Strix Halo (`gfx1151`) uses the same path but was not benchmarked. This is file transcription, not a live microphone or HTTP streaming API.
+`lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B and OpenAI Whisper Large v3 / Turbo on Linux with RADV, Wave32 and 16×16×16 FP16 cooperative matrices with FP32 accumulation. Tested on Radeon 890M (`gfx1150`); Strix Halo (`gfx1151`) uses the same path but was not benchmarked. Use `serve <model_dir>` for persistent `POST /v1/audio/transcriptions` requests.
 
 **ASR weight cache:** On first load, the CLI and benchmark tools write `.lunatic-<model>-<quantization>.asrc` inside the checkpoint directory. Subsequent launches memory-map the packed matrices and skip requantization. The first load includes the cost of writing the cache. Each quantization uses a separate file; keep the original safetensors. Changes to checkpoint shard metadata, the index, configuration, or packing layout invalidate cached data. Checksums detect damaged matrices. Read-only directories still work without writing a cache. Set `LUNATIC_ASR_CACHE=0` to bypass both reads and writes, or remove `.asrc` files to reclaim disk space. No audio or transcripts are stored in these files.
 
 ```bash
-cargo build --release --bin lunatic-local --bin perf_cohere_asr --bin perf_nemotron_asr
+cargo build --release --bin lunatic-local --bin perf_cohere_asr --bin perf_nemotron_asr --bin perf_whisper
 # Download a checkpoint with the Hugging Face CLI. Keep each model in its own directory.
 hf download CohereLabs/cohere-transcribe-2.0-nano config.json tokenizer.json model.safetensors \
   --local-dir models/cohere-transcribe-2.0-nano
 ./target/release/lunatic-local transcribe models/cohere-transcribe-2.0-nano audio.wav --lang en --quant q8_0
+
+# For the full model, replace whisper-large-v3-turbo with whisper-large-v3.
+hf download openai/whisper-large-v3-turbo config.json tokenizer.json model.safetensors \
+  --local-dir models/whisper-large-v3-turbo
+./target/release/lunatic-local transcribe models/whisper-large-v3-turbo audio.wav --lang en --quant q4_1
 ```
 
 Other checkpoint IDs: `CohereLabs/cohere-transcribe-2.0` and `nvidia/nemotron-3.5-asr-streaming-0.6b`. Include `processor_config.json` for Nemotron language prompts. Weights are quantized at load time, not converted to GGUF. Run `lunatic-local transcribe --help` for options.
 
-Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wav` from Cohere's test set, `--lang en --quant q4_1 --warmup 1 --runs 5` with `perf_cohere_asr` or `perf_nemotron_asr` (`--model <dir> --wav <file>`). Times include Mel extraction, encoder and decoder, excluding model loading. Cohere uses Wave32 WMMA bidirectional attention with FP16 probabilities and FP32 accumulation. Rounding can change greedy output, including punctuation.
+Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wav` from Cohere's test set, `--lang en --quant q4_1 --warmup 1 --runs 5` with `perf_cohere_asr`, `perf_nemotron_asr` or `perf_whisper` (`--model <dir> --wav <file>`). Times include Mel extraction, encoder and decoder, excluding model loading. Cohere uses Wave32 WMMA bidirectional attention with FP16 probabilities and FP32 accumulation. Rounding can change greedy output, including punctuation.
 
 | Checkpoint | Time | Real-time factor (audio duration / time) |
 |---|---:|---:|
 | Cohere Transcribe 2.0 Nano | 206.85 ms | 124.1× |
 | Cohere Transcribe 2.0 Full | 460.09 ms | 55.8× |
 | Nemotron 3.5 ASR Streaming 0.6B | 222.97 ms | 115.2× |
+| Whisper Large v3 Turbo (full 30 s window) | 442.65 ms | 58.0× |
+| Whisper Large v3 (full 30 s window) | 1,004.90 ms | 25.6× |
+
+### Vision on AMD RDNA 3.5 (Vulkan)
+
+Pass `--mmproj /path/to/mmproj-F16.gguf` to `serve` with the matching GGUF model. Check for `"vision":true` in `/v1/models`. The Wave32 path packs the rotated Q/K and V tensors into FP16, pads non-aligned head widths for WMMA and writes unpadded attention output for the projection. Live `/v1/chat/completions` image requests were tested on Radeon 890M with Qwen4-35B-A3B (72-wide fused QKV) and Inkling-2-Mini (64-wide separate Q/K/V).
 
 ### Flint v1.1 & Qwen4-35B-A3B on AMD RDNA 3.5 (`gfx1150` Live / `gfx1151` Strix Halo)
 

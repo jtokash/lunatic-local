@@ -25,7 +25,7 @@ fn main() {
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["cohere_asr_ops", "nemotron_asr_ops"]) {
+    for shader in OWNED.iter().copied().chain(["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");

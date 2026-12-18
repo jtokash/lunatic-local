@@ -87,7 +87,7 @@ COMMANDS:
   info <model.gguf>               Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
-  transcribe <model_dir> <wav>    Speech to text with Cohere or Nemotron ASR (CUDA / RDNA Vulkan / Metal)
+  transcribe <model_dir> <wav>    Speech to text with Cohere, Nemotron or Whisper
   help [command]                  Show general help or detailed help for a specific command
 
 GLOBAL OPTIONS:
@@ -273,14 +273,15 @@ USAGE:
 
 MODELS:
   Cohere Transcribe 2.0 Nano / Full or NVIDIA Nemotron 3.5 ASR Streaming 0.6B
-  Requires NVIDIA CUDA, AMD RDNA 3/3.5 WMMA or Apple Silicon Metal.
+  on NVIDIA CUDA, AMD RDNA 3/3.5 WMMA or Apple Silicon Metal.
+  Whisper Large v3 / Turbo on AMD RDNA WMMA or Apple Silicon Metal.
 
 OPTIONS:
   --device <N>        Select a CUDA device
   --lang <code>       Language hint, e.g. en or de
   --quant <format>    q4_1 (default), q4_0, q5_0, q8_0, f16, bf16
   --mode <mode>       Cohere: verbatim (default) or clean
-  --max-tokens <N>    Cohere: maximum generated tokens per chunk (default 448)
+  --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
 "
         ),
         HelpTopic::Bench => format!(

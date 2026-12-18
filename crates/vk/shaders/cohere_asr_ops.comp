@@ -98,8 +98,10 @@ void shortAttention() {
             z = z*a+w;
             m = peak;
         }
-        uint dst = (t*pc.a1+gy)*HEAD + lane;
-        for (uint i = 0; i < WIDTH; ++i) h3[dst+32*i] = float16_t(acc[i]/z);
+        uint d = pc.a2 == 0 ? HEAD : pc.a2;
+        uint dst = (t*pc.a1+gy)*d + lane;
+        for (uint i = 0; i < WIDTH; ++i)
+            if (lane+32*i < d) h3[dst+32*i] = float16_t(acc[i]/z);
     }
 }
 
@@ -157,10 +159,14 @@ void encoderAttention() {
         }
     }
     if (query + col >= first) {
-        uint dst = ((query+col)*pc.a1 + gy)*HEAD + parity;
+        // Vision may pad input heads (e.g. 72 -> 96); the output feeds
+        // a dense projection and must have the original logical stride.
+        uint d = pc.a2 == 0 ? HEAD : pc.a2;
+        uint dst = ((query+col)*pc.a1 + gy)*d + parity;
         [[unroll]] for (uint j = 0; j < TILES; ++j)
             [[unroll]] for (uint i = 0; i < 8; ++i)
-                h3[dst + 16*j + 2*i] = float16_t(acc[j][i] / norm);
+                if (16*j + 2*i + parity < d)
+                    h3[dst + 16*j + 2*i] = float16_t(acc[j][i] / norm);
     }
 }
 
@@ -286,10 +292,10 @@ void gemv() {
     }
     sum = subgroupAdd(sum);
     if (lane == 0) {
-        if (!packedWeights) b2[row] = sum.x;
+        if (!packedWeights) b2[row] = sum.x + (pc.a2 != 0 ? b3[row] : 0.0);
         else {
-            b3[row] = sum.x;
-            if (row+1 < pc.a0) b3[row+1] = sum.y;
+            b3[row] = sum.x + (pc.a2 != 0 ? b4[row] : 0.0);
+            if (row+1 < pc.a0) b3[row+1] = sum.y + (pc.a2 != 0 ? b4[row+1] : 0.0);
         }
     }
 }
