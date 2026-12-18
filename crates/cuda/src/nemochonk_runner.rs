@@ -42,27 +42,146 @@ struct DsaCacheSlot {
     fp8_kv: bool,
 }
 
-struct NemoPrefixEntry {
+struct NemoGpuPrefixSlot {
     tokens: Vec<u32>,
-    gdp_states: Vec<Vec<u8>>,
-    gdp_convs: Vec<Vec<u8>>,
-    last_normed_h: Vec<u8>, // BF16 [dim]
     mtp_ready_pos: usize,
+    pinned: bool,
+    stamp: u64,
+    gdp_states: Vec<DeviceBuffer>,
+    gdp_convs: Vec<DeviceBuffer>,
+    last_normed_h: DeviceBuffer, // BF16 [dim]
 }
 
-/// Compact 2-way associative n-gram (`4`-gram + `3`-gram) suffix table for `"prediction"` & `--no-draft` bursts.
+struct NemoPrefixRing {
+    slots: Vec<NemoGpuPrefixSlot>,
+    clock: u64,
+    /// Exact token sequence currently occupying `dsa_slots[0..dsa_lineage.len()]` in VRAM.
+    dsa_lineage: Vec<u32>,
+}
+
+impl NemoPrefixRing {
+    fn alloc(ctx: &CudaContext, cfg: &NemoChonkConfig, gdp_slots: &[GdpStateSlot], num_slots: usize) -> Result<Self> {
+        let mut slots = Vec::with_capacity(num_slots);
+        let dim_bytes = (cfg.dim * 2).max(16);
+        for _ in 0..num_slots {
+            let mut gs = Vec::with_capacity(gdp_slots.len());
+            let mut gc = Vec::with_capacity(gdp_slots.len());
+            for g in gdp_slots {
+                gs.push(DeviceBuffer::alloc(ctx, g.state.len())?);
+                gc.push(DeviceBuffer::alloc(ctx, g.conv_state.len())?);
+            }
+            slots.push(NemoGpuPrefixSlot {
+                tokens: Vec::new(),
+                mtp_ready_pos: 0,
+                pinned: false,
+                stamp: 0,
+                gdp_states: gs,
+                gdp_convs: gc,
+                last_normed_h: DeviceBuffer::alloc(ctx, dim_bytes)?,
+            });
+        }
+        Ok(Self {
+            slots,
+            clock: 0,
+            dsa_lineage: Vec::new(),
+        })
+    }
+
+    fn clear(&mut self) {
+        self.dsa_lineage.clear();
+        for s in &mut self.slots {
+            s.tokens.clear();
+            s.mtp_ready_pos = 0;
+            s.pinned = false;
+            s.stamp = 0;
+        }
+    }
+
+    fn unpin_all(&mut self) {
+        for s in &mut self.slots {
+            s.pinned = false;
+        }
+    }
+
+    /// Truncate `dsa_lineage` before writing new tokens at `start..` and invalidate any slot
+    /// whose positional `DSA` KV rows `>= start` are about to be overwritten.
+    fn will_overwrite_from(&mut self, start: usize, new_tail: &[u32]) {
+        let common = self
+            .dsa_lineage
+            .get(start..)
+            .map_or(0, |old| old.iter().zip(new_tail.iter()).take_while(|(a, b)| a == b).count());
+        let valid_until = start + common;
+        if valid_until < self.dsa_lineage.len() {
+            self.dsa_lineage.truncate(valid_until);
+            for s in &mut self.slots {
+                if s.tokens.len() > valid_until {
+                    s.tokens.clear();
+                    s.pinned = false;
+                }
+            }
+        }
+        if self.dsa_lineage.len() < start + new_tail.len() {
+            let have = self.dsa_lineage.len() - start;
+            self.dsa_lineage.extend_from_slice(&new_tail[have..]);
+        }
+    }
+
+    /// Find the longest valid GPU ring slot that is a prefix of `prompt`.
+    fn best_match(&mut self, prompt: &[u32]) -> Option<usize> {
+        let mut best: Option<(usize, usize)> = None; // (len, idx)
+        for (i, s) in self.slots.iter().enumerate() {
+            let slen = s.tokens.len();
+            if slen == 0 || slen > prompt.len() || slen > self.dsa_lineage.len() {
+                continue;
+            }
+            if prompt[..slen] == s.tokens[..] && self.dsa_lineage[..slen] == s.tokens[..] {
+                if best.is_none_or(|(bl, _)| slen > bl) {
+                    best = Some((slen, i));
+                }
+            }
+        }
+        if let Some((_, idx)) = best {
+            self.clock += 1;
+            self.slots[idx].stamp = self.clock;
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn pick_victim(&mut self, exact_tokens: &[u32]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        if let Some(i) = self.slots.iter().position(|s| s.tokens == exact_tokens) {
+            return Some(i);
+        }
+        if let Some(i) = self.slots.iter().position(|s| s.tokens.is_empty()) {
+            return Some(i);
+        }
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.pinned)
+            .min_by_key(|(_, s)| s.stamp)
+            .map(|(i, _)| i)
+    }
+}
+
+/// Compact 2-way associative n-gram (`5`-gram + `4`-gram + `3`-gram) suffix table (`512 KiB`, L2-resident)
+/// with exact token-span verification for zero-collision agentic context & `"prediction"` bursts.
 struct NemoSuffixTable {
     buckets: Vec<[(u64, u32); 2]>,
     hist: Vec<u32>,
 }
 
 impl NemoSuffixTable {
-    const MASK: usize = 4095;
+    const MASK: usize = 16383;
 
     fn new() -> Self {
         Self {
             buckets: vec![[(0, 0); 2]; Self::MASK + 1],
-            hist: Vec::with_capacity(8192),
+            hist: Vec::with_capacity(16384),
         }
     }
 
@@ -71,6 +190,16 @@ impl NemoSuffixTable {
         for b in &mut self.buckets {
             *b = [(0, 0); 2];
         }
+    }
+
+    #[inline]
+    fn h5(a: u32, b: u32, c: u32, d: u32, e: u32) -> u64 {
+        let mut h = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = h.rotate_left(19).wrapping_add((c as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+        h ^= (d as u64).rotate_left(31);
+        h = h.wrapping_mul(0xD6E8_FEB8_6659_FD93).wrapping_add(e as u64);
+        (h ^ (h >> 32)) | 1
     }
 
     #[inline]
@@ -102,51 +231,95 @@ impl NemoSuffixTable {
     }
 
     #[inline]
-    fn get(&self, key: u64) -> Option<usize> {
+    fn get_verified(&self, key: u64, pat: &[u32]) -> Option<usize> {
         let slot = &self.buckets[(key as usize) & Self::MASK];
-        if slot[0].0 == key {
-            Some(slot[0].1 as usize)
-        } else if slot[1].0 == key {
-            Some(slot[1].1 as usize)
-        } else {
-            None
+        for &(k, idx_u32) in slot {
+            if k == key {
+                let idx = idx_u32 as usize;
+                let plen = pat.len();
+                if idx >= plen && idx < self.hist.len() && self.hist[idx - plen..idx] == *pat {
+                    return Some(idx);
+                }
+            }
         }
+        None
     }
 
     fn ingest(&mut self, toks: &[u32]) {
         for &t in toks {
             let idx = self.hist.len() as u32;
-            if self.hist.len() >= 4 {
-                let n = self.hist.len();
+            let n = self.hist.len();
+            if n >= 5 {
+                self.put(
+                    Self::h5(
+                        self.hist[n - 5],
+                        self.hist[n - 4],
+                        self.hist[n - 3],
+                        self.hist[n - 2],
+                        self.hist[n - 1],
+                    ),
+                    idx,
+                );
+            }
+            if n >= 4 {
                 self.put(
                     Self::h4(self.hist[n - 4], self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]),
                     idx,
                 );
             }
-            if self.hist.len() >= 3 {
-                let n = self.hist.len();
+            if n >= 3 {
                 self.put(Self::h3(self.hist[n - 3], self.hist[n - 2], self.hist[n - 1]), idx);
             }
             self.hist.push(t);
         }
     }
 
-    fn propose(&self, cur_tok: u32, max_draft: usize) -> Vec<u32> {
-        if max_draft == 0 || self.hist.len() < 3 {
+    /// Strict collision-verified `5`-gram lookup for automatic zero-cost agentic context bursting.
+    fn propose_5gram(&self, cur_tok: u32, max_draft: usize) -> Vec<u32> {
+        if max_draft == 0 || self.hist.len() < 4 {
             return Vec::new();
         }
         let n = self.hist.len();
-        let hit = if n >= 3 {
-            self.get(Self::h4(self.hist[n - 3], self.hist[n - 2], self.hist[n - 1], cur_tok))
-                .or_else(|| self.get(Self::h3(self.hist[n - 2], self.hist[n - 1], cur_tok)))
-        } else {
-            None
+        let pat = [self.hist[n - 4], self.hist[n - 3], self.hist[n - 2], self.hist[n - 1], cur_tok];
+        let Some(start) = self.get_verified(Self::h5(pat[0], pat[1], pat[2], pat[3], pat[4]), &pat) else {
+            return Vec::new();
         };
+        let end = (start + max_draft).min(self.hist.len());
+        self.hist[start..end].to_vec()
+    }
+
+    fn propose(&self, cur_tok: u32, max_draft: usize) -> Vec<u32> {
+        if max_draft == 0 || self.hist.len() < 2 {
+            return Vec::new();
+        }
+        let n = self.hist.len();
+        let hit = self
+            .propose_5gram_idx(cur_tok)
+            .or_else(|| {
+                (n >= 3).then(|| {
+                    let p4 = [self.hist[n - 3], self.hist[n - 2], self.hist[n - 1], cur_tok];
+                    self.get_verified(Self::h4(p4[0], p4[1], p4[2], p4[3]), &p4)
+                })?
+            })
+            .or_else(|| {
+                let p3 = [self.hist[n - 2], self.hist[n - 1], cur_tok];
+                self.get_verified(Self::h3(p3[0], p3[1], p3[2]), &p3)
+            });
         let Some(start) = hit else {
             return Vec::new();
         };
         let end = (start + max_draft).min(self.hist.len());
         self.hist[start..end].to_vec()
+    }
+
+    #[inline]
+    fn propose_5gram_idx(&self, cur_tok: u32) -> Option<usize> {
+        if self.hist.len() < 4 {
+            return None;
+        }
+        let n = self.hist.len();
+        let pat = [self.hist[n - 4], self.hist[n - 3], self.hist[n - 2], self.hist[n - 1], cur_tok];
+        self.get_verified(Self::h5(pat[0], pat[1], pat[2], pat[3], pat[4]), &pat)
     }
 }
 
@@ -247,7 +420,9 @@ pub struct NemoChonkCuda {
     fixed_mtp_depth: Option<usize>,
     adaptive_mtp: bool,
     primed_prefix_len: Option<usize>,
-    prefix_cache: Option<NemoPrefixEntry>,
+    prefix_ring: NemoPrefixRing,
+    /// Exact tokens `[0..self.pos]` currently committed in live `gdp_slots` + `dsa_slots`.
+    active_tokens: Vec<u32>,
     last_hit: usize,
     last_stats: CudaSpecStats,
     suffix: NemoSuffixTable,
@@ -346,6 +521,20 @@ impl NemoChonkCuda {
         };
 
         let ws = Self::alloc_workspace(&ctx, &cfg, max_ctx, chunk_size)?;
+        let (free_vram, _) = ctx.mem_info().unwrap_or((0, 0));
+        let per_ring_slot = gdp_slots
+            .iter()
+            .map(|g| g.state.len() + g.conv_state.len())
+            .sum::<usize>()
+            + cfg.dim * 2;
+        let ring_slots = if free_vram >= 4 * (1usize << 30) {
+            16
+        } else if per_ring_slot > 0 && free_vram >= 512 * (1usize << 20) {
+            8
+        } else {
+            4
+        };
+        let prefix_ring = NemoPrefixRing::alloc(&ctx, &cfg, &gdp_slots, ring_slots)?;
         stream_main.synchronize()?;
 
         let allow_overlap = !is_integrated && !env_flag("LUNATIC_NO_MOE_OVERLAP");
@@ -391,7 +580,8 @@ impl NemoChonkCuda {
             fixed_mtp_depth,
             adaptive_mtp,
             primed_prefix_len: None,
-            prefix_cache: None,
+            prefix_ring,
+            active_tokens: Vec::with_capacity(4096),
             last_hit: 0,
             last_stats: CudaSpecStats::default(),
             suffix: NemoSuffixTable::new(),
@@ -526,7 +716,8 @@ impl NemoChonkCuda {
 
     pub fn clear_prefix_cache(&mut self) {
         self.primed_prefix_len = None;
-        self.prefix_cache = None;
+        self.prefix_ring.clear();
+        self.active_tokens.clear();
         self.last_hit = 0;
     }
 
@@ -540,6 +731,7 @@ impl NemoChonkCuda {
         self.pos = 0;
         self.mtp_pos = 0;
         self.has_prev_h = false;
+        self.active_tokens.clear();
         self.suffix.clear();
         Ok(())
     }
@@ -1640,48 +1832,65 @@ impl NemoChonkCuda {
         Ok(())
     }
 
-    fn save_prefix_snapshot(&mut self, tokens: &[u32], last_h_off: usize) -> Result<()> {
-        let mut gdp_states = Vec::with_capacity(self.gdp_slots.len());
-        let mut gdp_convs = Vec::with_capacity(self.gdp_slots.len());
-        for s in &self.gdp_slots {
-            let mut st = vec![0u8; s.state.len()];
-            s.state.read(0, &mut st)?;
-            gdp_states.push(st);
-            let mut cv = vec![0u8; s.conv_state.len()];
-            s.conv_state.read(0, &mut cv)?;
-            gdp_convs.push(cv);
+    /// Snapshot current GPU `gdp_slots` + `last_h_ptr` (`BF16 [dim]`) into `prefix_ring` via async `DtoD` (`~15 us`!).
+    fn save_gpu_prefix_slot(&mut self, tokens: &[u32], last_h_ptr: u64, pin: bool) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
         }
-        let mut last_normed_h = vec![0u8; self.cfg.dim * 2];
-        self.ws.normed_out.read(last_h_off, &mut last_normed_h)?;
-        self.prefix_cache = Some(NemoPrefixEntry {
-            tokens: tokens.to_vec(),
-            gdp_states,
-            gdp_convs,
-            last_normed_h,
-            mtp_ready_pos: self.mtp_pos,
-        });
+        let Some(idx) = self.prefix_ring.pick_victim(tokens) else {
+            return Ok(());
+        };
+        self.prefix_ring.clock += 1;
+        let stamp = self.prefix_ring.clock;
+        let slot = &mut self.prefix_ring.slots[idx];
+        for (i, g) in self.gdp_slots.iter().enumerate() {
+            copy_dtod_async(slot.gdp_states[i].ptr(), g.state.ptr(), g.state.len(), &self.stream_main)?;
+            copy_dtod_async(
+                slot.gdp_convs[i].ptr(),
+                g.conv_state.ptr(),
+                g.conv_state.len(),
+                &self.stream_main,
+            )?;
+        }
+        copy_dtod_async(
+            slot.last_normed_h.ptr(),
+            last_h_ptr,
+            self.cfg.dim * 2,
+            &self.stream_main,
+        )?;
+        slot.tokens.clear();
+        slot.tokens.extend_from_slice(tokens);
+        slot.mtp_ready_pos = self.mtp_pos;
+        slot.pinned = pin;
+        slot.stamp = stamp;
         Ok(())
     }
 
-    fn restore_prefix_snapshot(&mut self, hit_len: usize) -> Result<bool> {
-        let Some(ref entry) = self.prefix_cache else {
-            return Ok(false);
-        };
-        if entry.tokens.len() != hit_len {
-            return Ok(false);
+    fn restore_gpu_prefix_slot(&mut self, slot_idx: usize) -> Result<()> {
+        let slot = &self.prefix_ring.slots[slot_idx];
+        let hit_len = slot.tokens.len();
+        let mtp_ready = slot.mtp_ready_pos;
+        for (i, g) in self.gdp_slots.iter().enumerate() {
+            copy_dtod_async(g.state.ptr(), slot.gdp_states[i].ptr(), g.state.len(), &self.stream_main)?;
+            copy_dtod_async(
+                g.conv_state.ptr(),
+                slot.gdp_convs[i].ptr(),
+                g.conv_state.len(),
+                &self.stream_main,
+            )?;
         }
-        for (i, s) in self.gdp_slots.iter().enumerate() {
-            s.state.write_async(0, &entry.gdp_states[i], &self.stream_main)?;
-            s.conv_state.write_async(0, &entry.gdp_convs[i], &self.stream_main)?;
-        }
-        self.ws
-            .mtp_prev_h
-            .write_async(0, &entry.last_normed_h, &self.stream_main)?;
-        self.stream_main.synchronize()?;
+        copy_dtod_async(
+            self.ws.mtp_prev_h.ptr(),
+            slot.last_normed_h.ptr(),
+            self.cfg.dim * 2,
+            &self.stream_main,
+        )?;
         self.pos = hit_len;
-        self.mtp_pos = entry.mtp_ready_pos;
+        self.mtp_pos = mtp_ready;
         self.has_prev_h = true;
-        Ok(true)
+        self.active_tokens.clear();
+        self.active_tokens.extend_from_slice(&slot.tokens);
+        Ok(())
     }
 
     // ========================================================================
@@ -1693,7 +1902,13 @@ impl NemoChonkCuda {
             return Ok(0);
         }
         self.primed_prefix_len = None;
+        self.prefix_ring.unpin_all();
         let _ = self.prefill_internal(prefix, None, true)?;
+        if let Some(idx) = self.prefix_ring.best_match(prefix) {
+            if self.prefix_ring.slots[idx].tokens.len() == prefix.len() {
+                self.prefix_ring.slots[idx].pinned = true;
+            }
+        }
         self.primed_prefix_len = Some(prefix.len());
         Ok(prefix.len())
     }
@@ -1713,44 +1928,70 @@ impl NemoChonkCuda {
             self.max_ctx
         );
 
-        // Check prefix cache: reuse exact cached prefix when strictly < prompt.len() (or == prompt.len()!)
+        // 1. Zero-copy in-place continuation when `active_tokens` (`prompt_prev + generated_prev`)
+        //    is ALREADY live in `gdp_slots` + `dsa_slots` as a prefix of `prompt`!
         let mut start = 0usize;
-        if let Some(ref entry) = self.prefix_cache {
-            let elen = entry.tokens.len();
-            if elen <= prompt.len() && prompt[..elen] == entry.tokens[..] {
-                if elen == prompt.len() {
-                    if self.restore_prefix_snapshot(elen)? {
-                        self.last_hit = elen;
-                        self.suffix.clear();
-                        self.suffix.ingest(prompt);
-                        self.enqueue_select_tokens(
-                            self.ws.mtp_prev_h.ptr(),
-                            self.ws.out_toks.ptr(),
-                            1,
-                            elen - 1,
-                            sample,
-                        )?;
-                        let mut t0 = [0i32; 1];
-                        self.stream_main.synchronize()?;
-                        self.ws.out_toks.read(0, bytemuck::cast_slice_mut(&mut t0))?;
-                        return Ok(t0[0] as u32);
-                    }
-                } else if self.restore_prefix_snapshot(elen)? {
-                    start = elen;
-                }
+        let act_len = self.active_tokens.len();
+        let live_match = act_len > 0
+            && act_len == self.pos
+            && self.has_prev_h
+            && act_len <= prompt.len()
+            && self.prefix_ring.dsa_lineage.len() >= act_len
+            && prompt[..act_len] == self.active_tokens[..]
+            && self.prefix_ring.dsa_lineage[..act_len] == self.active_tokens[..];
+
+        if live_match {
+            if act_len == prompt.len() {
+                self.last_hit = act_len;
+                self.suffix.clear();
+                self.suffix.ingest(prompt);
+                self.enqueue_select_tokens(
+                    self.ws.mtp_prev_h.ptr(),
+                    self.ws.out_toks.ptr(),
+                    1,
+                    act_len - 1,
+                    sample,
+                )?;
+                let mut t0 = [0i32; 1];
+                self.stream_main.synchronize()?;
+                self.ws.out_toks.read(0, bytemuck::cast_slice_mut(&mut t0))?;
+                return Ok(t0[0] as u32);
             }
+            start = act_len;
+        } else if let Some(slot_idx) = self.prefix_ring.best_match(prompt) {
+            // 2. GPU-resident `DtoD` LCP snapback (`~15 us`!) to highest valid checkpoint `<= prompt.len()`
+            let slen = self.prefix_ring.slots[slot_idx].tokens.len();
+            self.restore_gpu_prefix_slot(slot_idx)?;
+            if slen == prompt.len() {
+                self.last_hit = slen;
+                self.suffix.clear();
+                self.suffix.ingest(prompt);
+                self.enqueue_select_tokens(
+                    self.ws.mtp_prev_h.ptr(),
+                    self.ws.out_toks.ptr(),
+                    1,
+                    slen - 1,
+                    sample,
+                )?;
+                let mut t0 = [0i32; 1];
+                self.stream_main.synchronize()?;
+                self.ws.out_toks.read(0, bytemuck::cast_slice_mut(&mut t0))?;
+                return Ok(t0[0] as u32);
+            }
+            start = slen;
         }
 
         if start == 0 {
             self.reset()?;
         }
         self.last_hit = start;
+        self.prefix_ring.will_overwrite_from(start, &prompt[start..]);
         self.suffix.clear();
         self.suffix.ingest(prompt);
 
         let dim_bytes = self.cfg.dim * 2;
-        // If we resumed from `start > 0` and MTP is loaded, bridge MTP slot `start - 1` using `(prompt[start], mtp_prev_h)`!
-        if start > 0 && self.has_prev_h {
+        // Bridge MTP KV slot `start - 1` using `(prompt[start], mtp_prev_h)` when MTP is warm up to `start - 1`.
+        if start > 0 && self.has_prev_h && self.mtp_pos + 1 == start {
             if let (Some(mtp), Some(mcache)) = (&self.weights.mtp, &self.mtp_dsa_slot) {
                 let next_t = [prompt[start] as i32];
                 self.ws
@@ -1772,10 +2013,15 @@ impl NemoChonkCuda {
             }
         }
 
+        let periodic_step = 4096usize.max(self.chunk_size);
+        let mut next_periodic = ((start / periodic_step) + 1) * periodic_step;
         let mut cur = start;
         let mut last_chunk_len = 0usize;
         while cur < prompt.len() {
-            let end = (cur + self.chunk_size).min(prompt.len());
+            let mut end = (cur + self.chunk_size).min(prompt.len());
+            if save_cache && next_periodic < prompt.len() && cur < next_periodic && end > next_periodic {
+                end = next_periodic;
+            }
             let m = end - cur;
             let chunk_i32: Vec<i32> = prompt[cur..end].iter().map(|&t| t as i32).collect();
             self.ws
@@ -1783,8 +2029,6 @@ impl NemoChonkCuda {
                 .write_async(0, bytemuck::cast_slice(&chunk_i32), &self.stream_main)?;
             self.enqueue_trunk_forward(m, cur, false, end, false)?;
 
-            // Warm MTP KV cache on teacher-forced pairs `(prompt[cur + 1 .. end], h[0 .. m - 1])`
-            // (and if another chunk follows, also `(prompt[end], h[m - 1])`!)
             if let (Some(mtp), Some(mcache)) = (&self.weights.mtp, &self.mtp_dsa_slot) {
                 let mtp_m = if end < prompt.len() { m } else { m.saturating_sub(1) };
                 if mtp_m > 0 {
@@ -1808,6 +2052,16 @@ impl NemoChonkCuda {
                 }
             }
 
+            if save_cache && end < prompt.len() && end >= next_periodic {
+                let ck_h_ptr = self.ws.normed_out.ptr() + ((m - 1) * dim_bytes) as u64;
+                // Note: at `end < prompt.len()`, `mtp_pos == end`; a restored prefix of len `end` expects `mtp_pos == end - 1`
+                let saved_mtp = self.mtp_pos;
+                self.mtp_pos = end.saturating_sub(1);
+                self.save_gpu_prefix_slot(&prompt[..end], ck_h_ptr, false)?;
+                self.mtp_pos = saved_mtp;
+                next_periodic = ((end / periodic_step) + 1) * periodic_step;
+            }
+
             cur = end;
             last_chunk_len = m;
         }
@@ -1826,14 +2080,16 @@ impl NemoChonkCuda {
             prompt.len() - 1,
             sample,
         )?;
-        self.stream_main.synchronize()?;
 
         self.pos = prompt.len();
         self.has_prev_h = true;
+        self.active_tokens.truncate(start);
+        self.active_tokens.extend_from_slice(&prompt[start..]);
 
         if save_cache {
-            self.save_prefix_snapshot(prompt, last_h_off)?;
+            self.save_gpu_prefix_slot(prompt, self.ws.mtp_prev_h.ptr(), false)?;
         }
+        self.stream_main.synchronize()?;
 
         let mut tok0 = [0i32; 1];
         self.ws.out_toks.read(0, bytemuck::cast_slice_mut(&mut tok0))?;
@@ -1841,10 +2097,7 @@ impl NemoChonkCuda {
     }
 
     pub fn eval_logits(&mut self, prompt: &[u32]) -> Result<Vec<f32>> {
-        // Keep a pinned `prime_prefix` intact across multi-question `/v1/systemone` & `/v1/decisions` evaluations!
-        let keep_primed = self
-            .primed_prefix_len
-            .is_some_and(|plen| plen < prompt.len() && self.prefix_cache.as_ref().is_some_and(|e| prompt.starts_with(&e.tokens)));
+        let keep_primed = self.primed_prefix_len.is_some_and(|plen| plen < prompt.len());
         let _ = self.prefill_internal(prompt, None, !keep_primed)?;
         self.weights.lm_head.as_ref().gemm_f32_ex(
             &self.kernels,
@@ -2220,8 +2473,9 @@ impl NemoChonkCuda {
         let mut pending_mtp_refresh: Vec<u32> = Vec::new();
         let use_mtp = self.weights.mtp.is_some();
         let has_pred = prediction_tokens.is_some_and(|p| !p.is_empty());
-        // On 512-expert MoE (`3.19 MiB/expert x 28`), adaptive MTP starts at depth 2 (`M = 3`) and
-        // promotes to depth 3 (`M = 4`) when rolling draft acceptance EMA >= 1.45 (demoting below 1.25).
+        let greedy = sample.is_none_or(|(c, _)| c.temp <= 0.0);
+        let allow_ctx_burst = greedy && !env_flag("LUNATIC_NO_CTX_BURST");
+        let mut ctx_burst_cooldown = 0usize;
         let mut ema_acc: f32 = 0.8;
         let mut cur_mtp_depth: usize = self
             .fixed_mtp_depth
@@ -2230,11 +2484,17 @@ impl NemoChonkCuda {
         while emitted < max_new && self.pos < self.max_ctx {
             let max_draft = crate::host::max_burst_draft_tokens(emitted, max_new, self.pos, self.max_ctx);
 
-            if max_draft > 0 && (use_mtp || has_pred) {
+            if max_draft > 0 && (use_mtp || has_pred || allow_ctx_burst) {
                 let t_d = std::time::Instant::now();
+                let mut from_ctx_burst = false;
                 let mut drafts = if has_pred {
                     self.suffix.propose(cur_tok, max_draft)
+                } else if allow_ctx_burst && ctx_burst_cooldown == 0 {
+                    let v = self.suffix.propose_5gram(cur_tok, max_draft);
+                    from_ctx_burst = !v.is_empty();
+                    v
                 } else {
+                    ctx_burst_cooldown = ctx_burst_cooldown.saturating_sub(1);
                     Vec::new()
                 };
                 let used_mtp = if drafts.is_empty() && use_mtp {
@@ -2250,10 +2510,27 @@ impl NemoChonkCuda {
                 if !drafts.is_empty() {
                     stats.drafted += drafts.len();
                     stats.rounds += 1;
+                    let start_pos = self.pos;
+                    let mut step_toks = Vec::with_capacity(1 + drafts.len());
+                    step_toks.push(cur_tok);
+                    step_toks.extend_from_slice(&drafts);
+                    self.prefix_ring.will_overwrite_from(start_pos, &step_toks);
+
                     let t_v = std::time::Instant::now();
                     let (committed, n_acc) = self.verify_spec_batch(cur_tok, &drafts, sample)?;
                     stats.verify_secs += t_v.elapsed().as_secs_f64();
                     stats.accepted += n_acc;
+
+                    // Keep `dsa_lineage` and `active_tokens` aligned with the `1 + n_acc` committed positions!
+                    self.prefix_ring.dsa_lineage.truncate(start_pos);
+                    self.prefix_ring.dsa_lineage.push(cur_tok);
+                    self.prefix_ring.dsa_lineage.extend_from_slice(&committed[..n_acc]);
+                    self.active_tokens.push(cur_tok);
+                    self.active_tokens.extend_from_slice(&committed[..n_acc]);
+
+                    if from_ctx_burst && n_acc == 0 {
+                        ctx_burst_cooldown = 6;
+                    }
                     if used_mtp && self.adaptive_mtp && self.cfg.moe_num_experts >= 128 {
                         ema_acc = 0.8 * ema_acc + 0.2 * (n_acc as f32);
                         if cur_mtp_depth == 1 && ema_acc >= 0.68 {
@@ -2273,22 +2550,19 @@ impl NemoChonkCuda {
                     }
                     if use_mtp {
                         if used_mtp {
-                            // Slots `0 .. pos - n_acc - 1` already refreshed; record accepted drafts `0..n_acc` for next round's batched refresh!
                             pending_mtp_refresh.extend_from_slice(&committed[..n_acc]);
                         } else {
-                            // Burst draft skipped MTP on `cur_tok`: record `cur_tok` + accepted drafts so MTP catches up cleanly if burst misses!
                             pending_mtp_refresh.push(cur_tok);
                             pending_mtp_refresh.extend_from_slice(&committed[..n_acc]);
                         }
                     }
 
                     let mut stop = false;
-                    for (ci, &tok) in committed.iter().enumerate() {
+                    for &tok in &committed {
                         cur_tok = tok;
                         emitted += 1;
                         if !sink(tok) || emitted >= max_new {
                             stop = true;
-                            let _ = ci;
                             break;
                         }
                     }
@@ -2299,9 +2573,12 @@ impl NemoChonkCuda {
                 }
             }
 
+            let start_pos = self.pos;
+            self.prefix_ring.will_overwrite_from(start_pos, &[cur_tok]);
             let t_v = std::time::Instant::now();
             let next = self.step_m1(cur_tok, sample)?;
             stats.verify_secs += t_v.elapsed().as_secs_f64();
+            self.active_tokens.push(cur_tok);
             self.suffix.ingest(&[cur_tok]);
             if use_mtp {
                 pending_mtp_refresh.push(cur_tok);
@@ -2312,6 +2589,35 @@ impl NemoChonkCuda {
                 break;
             }
         }
+
+        // Flush any trailing `pending_mtp_refresh` (`<= 3` tokens whose true target hidden states
+        // are still live in `ws.normed_out`) and record a post-turn GPU ring checkpoint so the
+        // next multi-turn agentic request resumes in-place in `0.00 ms`!
+        if let (Some(mtp), Some(mcache)) = (&self.weights.mtp, &self.mtp_dsa_slot) {
+            let n_ref = pending_mtp_refresh.len();
+            if n_ref > 0 && n_ref < MAX_SPEC_W && self.mtp_pos + n_ref + 1 == self.pos {
+                let ref_i32: Vec<i32> = pending_mtp_refresh.iter().map(|&t| t as i32).collect();
+                self.ws
+                    .tok_ids
+                    .write_async(0, bytemuck::cast_slice(&ref_i32), &self.stream_main)?;
+                self.enqueue_mtp_forward(
+                    mtp,
+                    mcache,
+                    self.ws.tok_ids.ptr(),
+                    0,
+                    self.ws.normed_out.ptr(),
+                    self.ws.mtp_step_h.ptr(),
+                    n_ref,
+                    self.mtp_pos,
+                    0,
+                    0,
+                )?;
+                self.mtp_pos += n_ref;
+            }
+        }
+        let act_copy = self.active_tokens.clone();
+        self.save_gpu_prefix_slot(&act_copy, self.ws.mtp_prev_h.ptr(), false)?;
+        self.stream_main.synchronize()?;
 
         self.last_stats = stats;
         Ok(stats)

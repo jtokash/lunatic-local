@@ -157,3 +157,125 @@ fn nemochonk_cuda_seeded_temperature_sampling_is_reproducible() -> Result<()> {
     assert_eq!(run_a, run_b, "seeded T>0 MTP sampling must be reproducible");
     Ok(())
 }
+
+#[test]
+fn nemochonk_agentic_multiturn_append_lcp_snapback_and_5gram_context_burst_are_bit_exact() -> Result<()> {
+    if !gpu_available() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let _cfg = write_toy_nemochonk_checkpoint(dir.path())?;
+
+    let mut runner = NemoChonkCuda::open(dir.path(), 256, 16, CudaOpts::fast(true))?;
+
+    // Turn 1: system + tools + repo snippet + user query (20 tokens > chunk=16 so periodic ring is also exercised)
+    let turn1_prompt: Vec<u32> = vec![
+        1, 17, 1010, 1011, 1012, 18, 5, 1013, 1014, 1015, 6, 3, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 4,
+    ];
+    let mut asst1 = Vec::new();
+    runner.generate_stream(&turn1_prompt, 8, None, &mut |t| {
+        asst1.push(t);
+        true
+    })?;
+    assert_eq!(asst1.len(), 8);
+
+    // Turn 2 (Agentic append): [turn1_prompt + asst1 + tool_results + user follow-up]
+    let mut turn2_prompt = turn1_prompt.clone();
+    turn2_prompt.extend_from_slice(&asst1);
+    turn2_prompt.extend_from_slice(&[7, 1030, 1031, 1032, 8, 3, 1033, 4]);
+
+    let mut asst2_hit = Vec::new();
+    runner.generate_stream(&turn2_prompt, 10, None, &mut |t| {
+        asst2_hit.push(t);
+        true
+    })?;
+    // In-place post-generation continuation must reuse `turn1_prompt` PLUS the 7 already-forwarded `asst1` tokens!
+    assert!(
+        runner.last_prefix_hit() >= turn1_prompt.len() + 7,
+        "expected post-turn agentic cache hit >= {}, got {}",
+        turn1_prompt.len() + 7,
+        runner.last_prefix_hit()
+    );
+
+    // Compare Turn 2 warm hit against a completely cold uncached Turn 2 run
+    let mut cold = NemoChonkCuda::open(dir.path(), 256, 16, CudaOpts::fast(false))?;
+    let mut asst2_cold = Vec::new();
+    cold.generate_stream(&turn2_prompt, 10, None, &mut |t| {
+        asst2_cold.push(t);
+        true
+    })?;
+    assert_eq!(
+        asst2_hit, asst2_cold,
+        "Warm multi-turn agentic append diverged from cold plain M=1 oracle!"
+    );
+
+    // Turn 3 (Divergent branch / retry from `turn1_prompt`, LCP == 20 < active history ~38):
+    // Must snap back to the `turn1_prompt` GPU checkpoint slot (`hit == 20`) instead of 0!
+    let mut turn3_branch = turn1_prompt.clone();
+    turn3_branch.extend_from_slice(&[34, 1040, 35, 9, 1041, 32, 1042, 2, 7, 1043, 8]);
+    let mut asst3_hit = Vec::new();
+    runner.generate_stream(&turn3_branch, 8, None, &mut |t| {
+        asst3_hit.push(t);
+        true
+    })?;
+    assert_eq!(
+        runner.last_prefix_hit(),
+        turn1_prompt.len(),
+        "expected LCP branch snapback to hit {}, got {}",
+        turn1_prompt.len(),
+        runner.last_prefix_hit()
+    );
+
+    cold.clear_prefix_cache();
+    cold.reset()?;
+    let mut asst3_cold = Vec::new();
+    cold.generate_stream(&turn3_branch, 8, None, &mut |t| {
+        asst3_cold.push(t);
+        true
+    })?;
+    assert_eq!(
+        asst3_hit, asst3_cold,
+        "LCP branch snapback diverged from cold plain M=1 oracle!"
+    );
+
+    // Part 4: Automatic 5-gram agentic prompt-context burst drafting (without explicit `prediction_tokens`)
+    // Embed `[turn1_prompt_tail(4 toks), asst1[0..8]]` earlier in an agentic context so a 5-gram match fires!
+    let mut ctx_burst_prompt: Vec<u32> = vec![1, 17];
+    ctx_burst_prompt.extend_from_slice(&turn1_prompt[turn1_prompt.len() - 4..]);
+    ctx_burst_prompt.extend_from_slice(&asst1);
+    ctx_burst_prompt.push(18);
+    ctx_burst_prompt.extend_from_slice(&turn1_prompt[1..]); // ends with same 4-token suffix -> 5-gram match with tok0!
+
+    cold.clear_prefix_cache();
+    cold.reset()?;
+    let mut baseline_burst = Vec::new();
+    cold.generate_stream(&ctx_burst_prompt, 10, None, &mut |t| {
+        baseline_burst.push(t);
+        true
+    })?;
+
+    // Now place the exact generated trajectory into the prompt's `[TOOL_RESULTS]` context and re-verify
+    let mut rich_agentic_prompt: Vec<u32> = vec![1, 7];
+    rich_agentic_prompt.extend_from_slice(&ctx_burst_prompt[ctx_burst_prompt.len() - 4..]);
+    rich_agentic_prompt.extend_from_slice(&baseline_burst);
+    rich_agentic_prompt.push(8);
+    rich_agentic_prompt.extend_from_slice(&ctx_burst_prompt[1..]);
+
+    cold.clear_prefix_cache();
+    cold.reset()?;
+    let mut want_rich = Vec::new();
+    cold.generate_stream(&rich_agentic_prompt, 10, None, &mut |t| {
+        want_rich.push(t);
+        true
+    })?;
+
+    runner.clear_prefix_cache();
+    runner.reset()?;
+    let mut got_rich = Vec::new();
+    runner.generate_stream(&rich_agentic_prompt, 10, None, &mut |t| {
+        got_rich.push(t);
+        true
+    })?;
+    assert_eq!(got_rich, want_rich, "5-gram context burst + MTP diverged from M=1!");
+    Ok(())
+}
