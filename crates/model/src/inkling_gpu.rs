@@ -718,6 +718,15 @@ struct PhysLayer {
     loop_forget: Option<[usize; 4]>,
 }
 
+impl PhysLayer {
+    // Match the gate to the attention sink's input precision. When the
+    // sink uses packed activations keep the gate on that same path.
+    fn use_f32_gate(&self, gpu: &Gpu) -> bool {
+        kernels::qwen4::use_qsa_wave32(gpu)
+            && self.wgate.canon == Canonical::Q8 && self.wsink.canon == Canonical::F32
+    }
+}
+
 impl InklingGpu {
     pub fn new(g: &Gguf, cfg: &InklingConfig, sc: &Sidecar, gpu: &Gpu, ctx: u32) -> Result<Self> {
         Self::new_with_batch(g, cfg, sc, gpu, ctx, 4)
@@ -1256,7 +1265,7 @@ impl InklingGpu {
                 let (pk, pushk, gk, gyk) = pl.wk.pipe_m(gpu, &keep, pipes, m, in_x1, in_q8_1, in_sa_1, i_k_raw, 0, e as u32, 0, dec_aux)?;
                 let (pv, pushv, gv, gyv) = pl.wv.pipe_m(gpu, &keep, pipes, m, in_x2, in_q8_2, in_sa_2, i_v_raw, 0, e as u32, 0, dec_aux)?;
                 let (pr, pushr, gr, gyr) = pl.wrel.pipe_m(gpu, &keep, pipes, m, i_x0, i_q8_0, i_sa_0, i_r, 0, e as u32, 0, dec_aux)?;
-                let (pg, pushg, gg, gyg) = if pl.wgate.canon == Canonical::Q8 && kernels::qwen4::use_qsa_wave32(gpu) {
+                let (pg, pushg, gg, gyg) = if pl.use_f32_gate(gpu) {
                     let w = &pl.wgate;
                     let d = &keep[i_dummy];
                     let pi = push_pipe(pipes, pipe_ink_op_m(gpu, OP_GATE_Q8_F32, m, &keep[w.ci], &keep[i_x0], &keep[i_gate], &keep[w.pi], d, d)?);
@@ -2389,7 +2398,7 @@ impl InklingGpu {
             add_dense(&pl.wk, &mut pipes, &mut ops, in_x1, in_q8_1, in_sa_1, i_k_raw, 0, e as u32, false)?;
             add_dense(&pl.wv, &mut pipes, &mut ops, in_x2, in_q8_2, in_sa_2, i_v_raw, 0, e as u32, false)?;
             add_dense(&pl.wrel, &mut pipes, &mut ops, i_x0, i_q8_0, i_sa_0, i_r, 0, e as u32, false)?;
-            if pl.wgate.canon == Canonical::Q8 && kernels::qwen4::use_qsa_wave32(gpu) {
+            if pl.use_f32_gate(gpu) {
                 let w = &pl.wgate;
                 let pi = push_pipe(&mut pipes, pipe_ink_op_m(gpu, OP_GATE_Q8_F32, 0, &self.keep[w.ci], &bufs[i_x0], &bufs[i_gate], &self.keep[w.pi], dummy, dummy)?);
                 ops.push(PrefillOp::GateQ8 { pi, rows: w.rows, k: w.k });

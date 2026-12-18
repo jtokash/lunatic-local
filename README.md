@@ -615,7 +615,7 @@ On a Radeon 890M (RADV), a 131-token prompt gave the following **single-run** ti
 
 Dense Wave32 models with at least 48 recurrent layers (including Qwen3.8-27B) now keep Gated DeltaNet state in FP32 to reduce accumulated rounding error. This doubles recurrent state and checkpoint storage, **not** KV or weight storage. Set `QWEN35_GDN_F32=0` before loading to restore FP16 state. The table above predates this change. Mixed-precision serial, batched and speculative paths can still disagree on close token choices.
 
-The legacy `GpuDecode` IQ4_XS CPU row split (`QWEN_CPU_SHARE`, default `0`) now waits for each GPU wave before running CPU rows. This prioritizes correctness over overlap; it does not enable CPU offload in `Qwen35Gpu`. Inkling on Wave32 keeps its Q8 attention-gate weights packed but multiplies them by FP32 activations in decode, verification and prefill.
+The legacy `GpuDecode` IQ4_XS CPU row split (`QWEN_CPU_SHARE`, default `0`) now waits for each GPU wave before running CPU rows. This prioritizes correctness over overlap; it does not enable CPU offload in `Qwen35Gpu`. Inkling on Wave32 keeps Q8 attention-gate weights packed and uses FP32 activations when the attention sink also consumes FP32. Flint and Inkling Wave32 sliding-window prefill anchor key tiles to logical sequence positions so a cache hit does not shift the softmax reduction boundaries.
 
 For greedy text generation, prefer a GGUF with an embedded MTP block (`--n-draft 1`); use `--no-draft` to compare. A matching external DFlash GGUF is **opt-in** for dense Wave32 Qwen3.x targets with Q5_K or Q6_K output heads:
 
