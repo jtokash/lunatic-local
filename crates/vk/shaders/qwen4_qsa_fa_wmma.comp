@@ -117,6 +117,9 @@ void main() {
     uint row_half = lane >> 4u; // 0..1  (RDNA3 WMMA row_half)
 
     uint pos0 = fr.u[0];
+    uint shape = fr.u[3];
+    bool tree = (shape >> 28u) == 9u && pc.n_tokens <= 16u;
+    uint fork = (shape >> 16u) & 255u, side = (shape >> 8u) & 255u;
     uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x7FFFFFFFu);
 #ifdef GATHER
     uint q_start = q_blk * 4u;
@@ -307,6 +310,8 @@ void main() {
                     uint r = r0 + row_half + 2u * e;
                     uint q_pos = pos0 + q_start + r;
                     bool keep = (r < q_len && col < k_len && k_pos <= q_pos);
+                    // Tree rows fit in the last (non-interior) query tile.
+                    if (tree && r >= side && k_pos >= pos0 + fork && k_pos < pos0 + side) keep = false;
                     if (SPARSE != 0u && keep) {
                         uint n_pool = (q_pos + 1u) >> 2u;
                         if (n_pool > 512u && k_pos < (n_pool << 2u)) {

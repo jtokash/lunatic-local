@@ -857,7 +857,7 @@ impl Engine {
                 let eff_nd = if n_draft == usize::MAX {
                     if df.is_some() {
                         // Amortize the large dense target sweep over a full draft block.
-                        if cfg.n_embd >= 4096 { 15 } else { 7 }
+                        if cfg.n_embd >= 4096 || std::env::var("LUNATIC_WEAVER").as_deref() == Ok("parallel") { 15 } else { 7 }
                     } else if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
                 } else {
                     n_draft
