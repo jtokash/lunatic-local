@@ -9,11 +9,12 @@
 use crate::nemochonk_config::{
     quantize_bf16_qscale_to_mxfp8_cpu, NemoBlockSpec, NemoChonkConfig, NemoFfnKind, NemoMixerKind,
 };
+use crate::params::NcBf16QscaleMxfp8Args;
 use crate::runner::CudaOpts;
-use crate::runtime::{Context as CudaContext, DeviceBuffer, Kernels, Stream};
+use crate::runtime::{Context as CudaContext, DeviceBuffer, Kernels, LaunchConfig, Stream};
 use crate::safetensors::{Dtype, Safetensors};
 use crate::weights::LinearWeight;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::Path;
 
 pub struct NemoWideConnGpu {
@@ -143,6 +144,42 @@ fn alloc_stacked_slices(
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn gpu_quantize_bf16_qscale_into(
+    ctx: &CudaContext,
+    stream: &Stream,
+    kernels: &Kernels,
+    w_bytes: &[u8],
+    qs_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    c_ptr: u64,
+    s_ptr: u64,
+) -> Result<()> {
+    let d_w = DeviceBuffer::alloc(ctx, w_bytes.len().max(16))?;
+    let d_qs = DeviceBuffer::alloc(ctx, qs_bytes.len().max(16))?;
+    d_w.write_async(0, w_bytes, stream)?;
+    d_qs.write_async(0, qs_bytes, stream)?;
+    let mut args = NcBf16QscaleMxfp8Args {
+        bf16_in: d_w.ptr(),
+        qscale_in: d_qs.ptr(),
+        e4m3_out: c_ptr,
+        ue8m0_out: s_ptr,
+        rows: rows as i32,
+        cols: cols as i32,
+    };
+    unsafe {
+        kernels.launch(
+            "nc_bf16_qscale_to_mxfp8",
+            &LaunchConfig::new([rows as u32, 1, 1], [128, 1, 1], stream),
+            &mut args,
+        )?;
+    }
+    // Keep `d_w` and `d_qs` alive until conversion completes on `stream`.
+    stream.synchronize()?;
+    Ok(())
+}
+
 fn load_linear_maybe_mxfp8(
     ctx: &CudaContext,
     stream: &Stream,
@@ -159,15 +196,35 @@ fn load_linear_maybe_mxfp8(
     let w_bytes = st.get(&w_name, Dtype::Bf16, &[rows, cols])?;
     if st.has(&qs_name) {
         let qs_bytes = st.get(&qs_name, Dtype::F32, &[rows, cols / 32])?;
-        let (codes, scales) = quantize_bf16_qscale_to_mxfp8_cpu(w_bytes, qs_bytes, rows, cols)
-            .with_context(|| format!("convert {prefix} to MXFP8"))?;
-        let c_buf = alloc_from_slice(ctx, stream, &codes, total)?;
-        let s_buf = alloc_from_slice(ctx, stream, &scales, total)?;
-        stream.synchronize()?;
-        Ok(LinearWeight::Mxfp8 {
-            codes: c_buf,
-            scales: s_buf,
-        })
+        if cols.is_multiple_of(32) && rows > 0 {
+            let c_buf = DeviceBuffer::alloc(ctx, rows * cols)?;
+            let s_buf = DeviceBuffer::alloc(ctx, rows * (cols / 32))?;
+            *total += c_buf.len() + s_buf.len();
+            gpu_quantize_bf16_qscale_into(
+                ctx,
+                stream,
+                kernels,
+                w_bytes,
+                qs_bytes,
+                rows,
+                cols,
+                c_buf.ptr(),
+                s_buf.ptr(),
+            )?;
+            Ok(LinearWeight::Mxfp8 {
+                codes: c_buf,
+                scales: s_buf,
+            })
+        } else {
+            let (codes, scales) = quantize_bf16_qscale_to_mxfp8_cpu(w_bytes, qs_bytes, rows, cols)?;
+            let c_buf = alloc_from_slice(ctx, stream, &codes, total)?;
+            let s_buf = alloc_from_slice(ctx, stream, &scales, total)?;
+            stream.synchronize()?;
+            Ok(LinearWeight::Mxfp8 {
+                codes: c_buf,
+                scales: s_buf,
+            })
+        }
     } else if auto_quant_mxfp8 && cols.is_multiple_of(32) {
         let tmp = DeviceBuffer::alloc(ctx, w_bytes.len().max(16))?;
         tmp.write_async(0, w_bytes, stream)?;
@@ -182,6 +239,7 @@ fn load_linear_maybe_mxfp8(
 fn load_stacked_linear_maybe_mxfp8(
     ctx: &CudaContext,
     stream: &Stream,
+    kernels: &Kernels,
     st: &Safetensors,
     parts: &[(&str, usize)],
     cols: usize,
@@ -197,10 +255,24 @@ fn load_stacked_linear_maybe_mxfp8(
         for &(pfx, rows) in parts {
             let w_bytes = st.get(&format!("{pfx}.weight"), Dtype::Bf16, &[rows, cols])?;
             let qs_bytes = st.get(&format!("{pfx}.qscale_weight"), Dtype::F32, &[rows, cols / 32])?;
-            let (codes, scales) = quantize_bf16_qscale_to_mxfp8_cpu(w_bytes, qs_bytes, rows, cols)?;
-            c_buf.write_async(r_off * cols, &codes, stream)?;
-            s_buf.write_async(r_off * (cols / 32), &scales, stream)?;
-            stream.synchronize()?;
+            if cols.is_multiple_of(32) && rows > 0 {
+                gpu_quantize_bf16_qscale_into(
+                    ctx,
+                    stream,
+                    kernels,
+                    w_bytes,
+                    qs_bytes,
+                    rows,
+                    cols,
+                    c_buf.ptr() + (r_off * cols) as u64,
+                    s_buf.ptr() + (r_off * (cols / 32)) as u64,
+                )?;
+            } else {
+                let (codes, scales) = quantize_bf16_qscale_to_mxfp8_cpu(w_bytes, qs_bytes, rows, cols)?;
+                c_buf.write_async(r_off * cols, &codes, stream)?;
+                s_buf.write_async(r_off * (cols / 32), &scales, stream)?;
+                stream.synchronize()?;
+            }
             r_off += rows;
         }
         Ok(LinearWeight::Mxfp8 {
@@ -262,6 +334,7 @@ fn load_dsa(
     let wqkv = load_stacked_linear_maybe_mxfp8(
         ctx,
         stream,
+        kernels,
         st,
         &[
             (&wq_p, cfg.n_heads * cfg.head_dim),

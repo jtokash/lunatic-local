@@ -338,6 +338,8 @@ struct NemoWorkspace {
     // GDP workspace
     gdp_proj: DeviceBuffer,      // bf16 [max_batch, gdp_proj_stride]
     gdp_qkv_conv: DeviceBuffer,  // bf16 [max_batch, gdp_conv_dim]
+    gdp_prep_qk: DeviceBuffer,   // f32  [max_batch, gdp_v_heads, 4, 128]
+    gdp_prep_gb: DeviceBuffer,   // f32  [max_batch, gdp_v_heads, 4]
     gdp_o_raw: DeviceBuffer,     // f32  [max_batch, gdp_o_dim]
     gdp_o: DeviceBuffer,         // bf16 [max_batch, gdp_o_dim]
     // DSA workspace
@@ -374,6 +376,8 @@ struct NemoWorkspace {
     moe_uniq_cnts: DeviceBuffer, // i32  [64]
     moe_uniq_pairs: DeviceBuffer,// i32  [64 * 4]
     moe_nuniq: DeviceBuffer,     // i32  [1]
+    moe_act_q: DeviceBuffer,     // u8   [max_batch * top_k, max(moe_hidden, latent_dim)]
+    moe_act_s: DeviceBuffer,     // u8   [max_batch * top_k, max(moe_hidden, latent_dim) / 32]
     // MXFP8 prefill dynamic-quant scratch (separate for main & moe streams)
     mxfp8_q_main: DeviceBuffer,
     mxfp8_s_main: DeviceBuffer,
@@ -639,6 +643,8 @@ impl NemoChonkCuda {
             normed_out: a(max_batch * dim * 2)?,
             gdp_proj: a(max_batch * gdp_proj_stride.max(1) * 2)?,
             gdp_qkv_conv: a(max_batch * cfg.gdp_conv_dim().max(1) * 2)?,
+            gdp_prep_qk: a(max_batch * cfg.gdp_v_heads.max(1) * 4 * 128 * 4)?,
+            gdp_prep_gb: a(max_batch * cfg.gdp_v_heads.max(1) * 4 * 4)?,
             gdp_o_raw: a(max_batch * cfg.gdp_o_dim().max(1) * 4)?,
             gdp_o: a(max_batch * cfg.gdp_o_dim().max(1) * 2)?,
             dsa_qkv: a(max_batch * qkv_stride * 2)?,
@@ -653,8 +659,8 @@ impl NemoChonkCuda {
             dsa_b16_state: a(MAX_SPEC_W * 16)?,
             dsa_tie_ords: a(MAX_SPEC_W * 8192 * 4)?,
             dsa_tie_idxs: a(MAX_SPEC_W * 8192 * 4)?,
-            dsa_split_acc: a(MAX_SPEC_W * cfg.n_heads * 8 * cfg.head_dim * 4)?,
-            dsa_split_lse: a(MAX_SPEC_W * cfg.n_heads * 8 * 2 * 4)?,
+            dsa_split_acc: a(MAX_SPEC_W * cfg.n_heads * 32 * cfg.head_dim * 4)?,
+            dsa_split_lse: a(MAX_SPEC_W * cfg.n_heads * 32 * 2 * 4)?,
             dsa_attn_out: a(max_batch * cfg.n_heads * cfg.head_dim * 2)?,
             dense_h1: a(max_batch * max_ffn_h * 2)?,
             moe_gate_down: a(max_batch * (cfg.moe_num_experts + cfg.moe_latent_dim).max(1) * 2)?,
@@ -672,6 +678,8 @@ impl NemoChonkCuda {
             moe_uniq_cnts: a(64 * 4)?,
             moe_uniq_pairs: a(64 * 4 * 4)?,
             moe_nuniq: a(16)?,
+            moe_act_q: a(max_pairs * cfg.moe_expert_hidden_dim.max(cfg.moe_latent_dim).max(32))?,
+            moe_act_s: a(max_pairs * (cfg.moe_expert_hidden_dim.max(cfg.moe_latent_dim).max(32) / 32).max(1))?,
             mxfp8_q_main: a(max_batch * max_k_mxfp8)?,
             mxfp8_s_main: a(max_batch * (max_k_mxfp8 / 32).max(1))?,
             mxfp8_q_moe: a(max_batch * max_k_mxfp8)?,
@@ -844,6 +852,18 @@ impl NemoChonkCuda {
             )?;
         }
 
+        let mut p_args = NcGdpPrepArgs {
+            qkv_conv: self.ws.gdp_qkv_conv.ptr(),
+            proj_all: self.ws.gdp_proj.ptr(),
+            a_log: gdp.a_log.ptr(),
+            dt_bias: gdp.dt_bias.ptr(),
+            prep_qk_out: self.ws.gdp_prep_qk.ptr(),
+            prep_gb_out: self.ws.gdp_prep_gb.ptr(),
+            num_tokens: m as i32,
+            n_heads: self.cfg.gdp_v_heads as i32,
+            proj_stride: proj_stride as i32,
+            _pad: 0,
+        };
         let mut r_args = NcGdpRecurArgs {
             qkv_conv: self.ws.gdp_qkv_conv.ptr(),
             proj_all: self.ws.gdp_proj.ptr(),
@@ -854,6 +874,8 @@ impl NemoChonkCuda {
             o_raw_f32: self.ws.gdp_o_raw.ptr(),
             out: self.ws.gdp_o.ptr(),
             state_ckpts: if save_spec_ckpts && m > 1 { slot.state_ckpts.ptr() } else { 0 },
+            prep_qk: self.ws.gdp_prep_qk.ptr(),
+            prep_gb: self.ws.gdp_prep_gb.ptr(),
             num_tokens: m as i32,
             n_heads: self.cfg.gdp_v_heads as i32,
             proj_stride: proj_stride as i32,
@@ -861,8 +883,13 @@ impl NemoChonkCuda {
         };
         unsafe {
             self.kernels.launch(
-                "nc_gdp_h3_recur",
-                &self.cfg_pdl([self.cfg.gdp_v_heads as u32, 4, 1], [32, 1, 1], &self.stream_main, m),
+                "nc_gdp_prep_tokens",
+                &self.cfg_pdl([self.cfg.gdp_v_heads as u32, m as u32, 1], [128, 1, 1], &self.stream_main, m),
+                &mut p_args,
+            )?;
+            self.kernels.launch(
+                "nc_gdp_h3_recur_s8",
+                &self.cfg_pdl([self.cfg.gdp_v_heads as u32, 8, 1], [32, 1, 1], &self.stream_main, m),
                 &mut r_args,
             )?;
             self.kernels.launch(
@@ -1051,8 +1078,10 @@ impl NemoChonkCuda {
             }
         }
 
+        let use_tc16_mqa =
+            self.cfg.n_heads == 16 && self.cfg.head_dim == 256 && !env_flag("LUNATIC_SCALAR_MQA");
         let num_splits = if m <= MAX_SPEC_W && seq_cap > 256 && !env_flag("LUNATIC_NO_MQA_SPLITK") {
-            8usize
+            if use_tc16_mqa { 32usize } else { 8usize }
         } else {
             1usize
         };
@@ -1075,11 +1104,19 @@ impl NemoChonkCuda {
             _pad: 0,
         };
         unsafe {
-            self.kernels.launch(
-                "nc_dsa_sparse_mqa",
-                &LaunchConfig::new([self.cfg.n_heads as u32, m as u32, num_splits as u32], [128, 1, 1], &self.stream_main),
-                &mut mq,
-            )?;
+            if use_tc16_mqa {
+                self.kernels.launch(
+                    "nc_dsa_sparse_mqa_tc16",
+                    &self.cfg_pdl([1, m as u32, num_splits as u32], [128, 1, 1], &self.stream_main, m),
+                    &mut mq,
+                )?;
+            } else {
+                self.kernels.launch(
+                    "nc_dsa_sparse_mqa",
+                    &LaunchConfig::new([self.cfg.n_heads as u32, m as u32, num_splits as u32], [128, 1, 1], &self.stream_main),
+                    &mut mq,
+                )?;
+            }
             if num_splits > 1 {
                 self.kernels.launch(
                     "nc_dsa_sparse_mqa_merge",
@@ -1158,6 +1195,8 @@ impl NemoChonkCuda {
                 tile_map: 0,
                 num_tiles_ptr: 0,
                 out_f32: self.ws.moe_inter.ptr(),
+                act_e4m3: 0,
+                act_ue8m0: 0,
                 num_tokens: m as i32,
                 top_k: top_k as i32,
                 out_dim: hid as i32,
@@ -1182,6 +1221,8 @@ impl NemoChonkCuda {
                 tile_map: 0,
                 num_tiles_ptr: 0,
                 out_f32: self.ws.moe_partials.ptr(),
+                act_e4m3: 0,
+                act_ue8m0: 0,
                 num_tokens: m as i32,
                 top_k: top_k as i32,
                 out_dim: lat as i32,
@@ -1280,6 +1321,13 @@ impl NemoChonkCuda {
                     &mut gb,
                 )?;
             }
+            let mut qa1 = NcMoeActQuantArgs {
+                inp_f32: self.ws.moe_z.ptr(),
+                out_e4m3: self.ws.moe_act_q.ptr(),
+                out_ue8m0: self.ws.moe_act_s.ptr(),
+                rows: m as i32,
+                cols: lat as i32,
+            };
             let mut m1 = NcMoeMxfp4Args {
                 inp_f32: self.ws.moe_z.ptr(),
                 weights_u8: moe.experts_w1.ptr(),
@@ -1290,6 +1338,8 @@ impl NemoChonkCuda {
                 tile_map: self.ws.moe_tiles.ptr(),
                 num_tiles_ptr: self.ws.moe_ntiles.ptr(),
                 out_f32: self.ws.moe_inter.ptr(),
+                act_e4m3: self.ws.moe_act_q.ptr(),
+                act_ue8m0: self.ws.moe_act_s.ptr(),
                 num_tokens: m as i32,
                 top_k: top_k as i32,
                 out_dim: hid as i32,
@@ -1299,11 +1349,23 @@ impl NemoChonkCuda {
             };
             unsafe {
                 self.kernels.launch(
+                    "nc_moe_quant_act_mxfp8",
+                    &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], stream),
+                    &mut qa1,
+                )?;
+                self.kernels.launch(
                     "nc_moe_mxfp4_grouped_tc",
-                    &LaunchConfig::new([(hid as u32).div_ceil(32), max_tiles as u32, 1], [128, 1, 1], stream),
+                    &LaunchConfig::new([(hid as u32).div_ceil(64), max_tiles as u32, 1], [128, 1, 1], stream),
                     &mut m1,
                 )?;
             }
+            let mut qa2 = NcMoeActQuantArgs {
+                inp_f32: self.ws.moe_inter.ptr(),
+                out_e4m3: self.ws.moe_act_q.ptr(),
+                out_ue8m0: self.ws.moe_act_s.ptr(),
+                rows: (m * top_k) as i32,
+                cols: hid as i32,
+            };
             let mut m2 = NcMoeMxfp4Args {
                 inp_f32: self.ws.moe_inter.ptr(),
                 weights_u8: moe.experts_w2.ptr(),
@@ -1314,6 +1376,8 @@ impl NemoChonkCuda {
                 tile_map: self.ws.moe_tiles.ptr(),
                 num_tiles_ptr: self.ws.moe_ntiles.ptr(),
                 out_f32: self.ws.moe_partials.ptr(),
+                act_e4m3: self.ws.moe_act_q.ptr(),
+                act_ue8m0: self.ws.moe_act_s.ptr(),
                 num_tokens: m as i32,
                 top_k: top_k as i32,
                 out_dim: lat as i32,
@@ -1323,8 +1387,13 @@ impl NemoChonkCuda {
             };
             unsafe {
                 self.kernels.launch(
+                    "nc_moe_quant_act_mxfp8",
+                    &LaunchConfig::new([(m * top_k) as u32, 1, 1], [128, 1, 1], stream),
+                    &mut qa2,
+                )?;
+                self.kernels.launch(
                     "nc_moe_mxfp4_grouped_tc",
-                    &LaunchConfig::new([(lat as u32).div_ceil(32), max_tiles as u32, 1], [128, 1, 1], stream),
+                    &LaunchConfig::new([(lat as u32).div_ceil(64), max_tiles as u32, 1], [128, 1, 1], stream),
                     &mut m2,
                 )?;
             }
@@ -1955,6 +2024,48 @@ impl NemoChonkCuda {
         slot.tokens.extend_from_slice(tokens);
         slot.mtp_ready_pos = self.mtp_pos;
         slot.pinned = pin;
+        slot.stamp = stamp;
+        Ok(())
+    }
+
+    /// Snapshot post-token `ckpt_k` (`0..n_advance`) from a just-verified speculative batch
+    /// (`ckpt_k + 1 < n_advance` reads `state_ckpts[ckpt_k]`/`conv_ckpts[ckpt_k]`; otherwise live `state`/`conv_state`),
+    /// capturing the exact post-`[/THINK]` (`token == 35`) GPU prefix state in `15 us` `DtoD` even mid-batch
+    /// so OpenAI/Anthropic multi-turn tool calls with synthetic `tool_call_id`s hit `100%` of `prompt + [THINK]...[/THINK]`!
+    fn save_gpu_prefix_slot_at_spec_ckpt(&mut self, prefix_len: usize, ckpt_k: usize, n_advance: usize) -> Result<()> {
+        if prefix_len == 0 || prefix_len > self.active_tokens.len() {
+            return Ok(());
+        }
+        let Some(idx) = self.prefix_ring.pick_victim(&self.active_tokens[..prefix_len]) else {
+            return Ok(());
+        };
+        self.prefix_ring.clock += 1;
+        let stamp = self.prefix_ring.clock;
+        let st_bytes = self.cfg.gdp_v_heads * self.cfg.gdp_v_head_dim * self.cfg.gdp_qk_head_dim * 4;
+        let cv_bytes = self.cfg.gdp_conv_dim() * 3 * 2;
+        let slot = &mut self.prefix_ring.slots[idx];
+        for (i, g) in self.gdp_slots.iter().enumerate() {
+            let (src_st, src_cv) = if ckpt_k + 1 < n_advance {
+                (
+                    g.state_ckpts.ptr() + (ckpt_k * st_bytes) as u64,
+                    g.conv_ckpts.ptr() + (ckpt_k * cv_bytes) as u64,
+                )
+            } else {
+                (g.state.ptr(), g.conv_state.ptr())
+            };
+            copy_dtod_async(slot.gdp_states[i].ptr(), src_st, st_bytes, &self.stream_main)?;
+            copy_dtod_async(slot.gdp_convs[i].ptr(), src_cv, cv_bytes, &self.stream_main)?;
+        }
+        copy_dtod_async(
+            slot.last_normed_h.ptr(),
+            self.ws.normed_out.ptr() + (ckpt_k * self.cfg.dim * 2) as u64,
+            self.cfg.dim * 2,
+            &self.stream_main,
+        )?;
+        slot.tokens.clear();
+        slot.tokens.extend_from_slice(&self.active_tokens[..prefix_len]);
+        slot.mtp_ready_pos = self.mtp_pos.min(prefix_len.saturating_sub(1));
+        slot.pinned = false;
         slot.stamp = stamp;
         Ok(())
     }
@@ -2629,11 +2740,19 @@ impl NemoChonkCuda {
                     stats.accepted += n_acc;
 
                     // Keep `dsa_lineage` and `active_tokens` aligned with the `1 + n_acc` committed positions!
+                    let prev_active_len = self.active_tokens.len();
                     self.prefix_ring.dsa_lineage.truncate(start_pos);
                     self.prefix_ring.dsa_lineage.push(cur_tok);
                     self.prefix_ring.dsa_lineage.extend_from_slice(&committed[..n_acc]);
                     self.active_tokens.push(cur_tok);
                     self.active_tokens.extend_from_slice(&committed[..n_acc]);
+
+                    let n_adv = 1 + n_acc;
+                    for ck in 0..n_adv {
+                        if self.active_tokens[prev_active_len + ck] == 35 {
+                            self.save_gpu_prefix_slot_at_spec_ckpt(prev_active_len + ck + 1, ck, n_adv)?;
+                        }
+                    }
 
                     if from_ctx_burst && n_acc == 0 {
                         ctx_burst_cooldown = 6;
@@ -2686,6 +2805,10 @@ impl NemoChonkCuda {
             let next = self.step_m1(cur_tok, sample)?;
             stats.verify_secs += t_v.elapsed().as_secs_f64();
             self.active_tokens.push(cur_tok);
+            if cur_tok == 35 {
+                let p_len = self.active_tokens.len();
+                self.save_gpu_prefix_slot_at_spec_ckpt(p_len, 0, 1)?;
+            }
             self.suffix.ingest(&[cur_tok]);
             if use_mtp {
                 pending_mtp_refresh.push(cur_tok);

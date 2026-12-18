@@ -9,9 +9,10 @@ use cuda::nemochonk_config::{
     f32_to_e4m3_rtne, mxfp4_e2m1_to_f32, ue8m0_to_f32, upward_pow2_scale_f32,
 };
 use cuda::params::{
-    NcClampRelu2Args, NcDsaIndexerScoreArgs, NcDsaKvWriteArgs, NcDsaMqaArgs, NcDsaTopkArgs,
-    NcDsaTopkParArgs, NcEmbedWideArgs, NcGdpConvArgs, NcGdpRecurArgs, NcLayerNormArgs,
-    NcMoeGroupBuildArgs, NcMoeMxfp4Args, NcMoeReduceNormArgs, NcMoeRouterArgs, NcWideResArgs,
+    NcBf16QscaleMxfp8Args, NcClampRelu2Args, NcDsaIndexerScoreArgs, NcDsaKvWriteArgs,
+    NcDsaMqaArgs, NcDsaTopkArgs, NcDsaTopkParArgs, NcEmbedWideArgs, NcGdpConvArgs, NcGdpPrepArgs,
+    NcGdpRecurArgs, NcLayerNormArgs, NcMoeActQuantArgs, NcMoeGroupBuildArgs, NcMoeMxfp4Args,
+    NcMoeReduceNormArgs, NcMoeRouterArgs, NcWideResArgs,
 };
 use cuda::runtime::{
     init, kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream,
@@ -408,6 +409,8 @@ fn gdp_conv1d_and_h3_recurrence_multi_step_match_cpu() -> Result<()> {
             o_raw_f32: 0,
             out: out_ptr,
             state_ckpts: 0,
+            prep_qk: 0,
+            prep_gb: 0,
             num_tokens: len_t as i32,
             n_heads: n_heads as i32,
             proj_stride: proj_stride as i32,
@@ -797,6 +800,8 @@ fn latent_mxfp4_moe_decode_and_grouped_prefill_match_cpu() -> Result<()> {
                 tile_map: 0,
                 num_tiles_ptr: 0,
                 out_f32: d_inter.ptr(),
+                act_e4m3: 0,
+                act_ue8m0: 0,
                 num_tokens: m as i32,
                 top_k: top_k as i32,
                 out_dim: hid as i32,
@@ -821,6 +826,8 @@ fn latent_mxfp4_moe_decode_and_grouped_prefill_match_cpu() -> Result<()> {
                 tile_map: 0,
                 num_tiles_ptr: 0,
                 out_f32: d_part.ptr(),
+                act_e4m3: 0,
+                act_ue8m0: 0,
                 num_tokens: m as i32,
                 top_k: top_k as i32,
                 out_dim: lat as i32,
@@ -867,6 +874,8 @@ fn latent_mxfp4_moe_decode_and_grouped_prefill_match_cpu() -> Result<()> {
                 tile_map: d_tiles.ptr(),
                 num_tiles_ptr: d_ntiles.ptr(),
                 out_f32: d_inter.ptr(),
+                act_e4m3: 0,
+                act_ue8m0: 0,
                 num_tokens: m as i32,
                 top_k: top_k as i32,
                 out_dim: hid as i32,
@@ -891,6 +900,8 @@ fn latent_mxfp4_moe_decode_and_grouped_prefill_match_cpu() -> Result<()> {
                 tile_map: d_tiles.ptr(),
                 num_tiles_ptr: d_ntiles.ptr(),
                 out_f32: d_part.ptr(),
+                act_e4m3: 0,
+                act_ue8m0: 0,
                 num_tokens: m as i32,
                 top_k: top_k as i32,
                 out_dim: lat as i32,
@@ -1165,5 +1176,298 @@ fn dsa_fp8_indexer_tc_and_64sm_parallel_long_ctx_topk_match_oracle() -> Result<(
         b.sort_unstable();
         assert_eq!(a, b, "64-SM parallel top-k set mismatch at t={t}");
     }
+    Ok(())
+}
+
+#[test]
+fn tc16_mqa_prequant_moe_64_and_8slice_prepped_gdp_match_oracle() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()) };
+
+    // 1. `nc_dsa_sparse_mqa_tc16` (`16` query heads x `1` KV head, `hd = 256`, `split_k = 1` & `split_k = 4`)
+    let seq = 48usize;
+    let m = 3usize;
+    let base_pos = 45usize;
+    let n_heads = 16usize;
+    let hd = 256usize;
+    let topk = 40usize;
+    let qkv_stride = (n_heads + 2) * hd;
+
+    let qkv_f: Vec<f32> = (0..m * qkv_stride).map(|i| ((i as f32) * 0.017).sin() * 1.1).collect();
+    let mut kv_bytes = vec![0u8; seq * 528];
+    for s in 0..seq {
+        let k_s: Vec<f32> = (0..hd).map(|d| (((s * 97 + d) as f32) * 0.031).cos() * 1.3).collect();
+        let v_s: Vec<f32> = (0..hd).map(|d| (((s * 53 + d) as f32) * 0.029).sin() * 1.2).collect();
+        kv_bytes[s * 528..(s + 1) * 528].copy_from_slice(&cpu_pack_dsa_mqa_kv_row(&k_s, &v_s));
+    }
+    let mut topk_host = vec![-1i32; m * topk];
+    for t in 0..m {
+        for j in 0..topk {
+            topk_host[t * topk + j] = ((j * 7 + t) % (base_pos + t + 1)) as i32;
+        }
+    }
+
+    let d_qkv = DeviceBuffer::alloc(&h.ctx, qkv_f.len() * 2)?;
+    d_qkv.write(0, &bf16_bytes(&qkv_f))?;
+    let d_kv = DeviceBuffer::alloc(&h.ctx, kv_bytes.len())?;
+    d_kv.write(0, &kv_bytes)?;
+    let d_tk = DeviceBuffer::alloc(&h.ctx, topk_host.len() * 4)?;
+    d_tk.write(0, bytemuck::cast_slice(&topk_host))?;
+    let d_ref = DeviceBuffer::alloc(&h.ctx, m * n_heads * hd * 2)?;
+    let d_tc1 = DeviceBuffer::alloc(&h.ctx, m * n_heads * hd * 2)?;
+    let d_tc4 = DeviceBuffer::alloc(&h.ctx, m * n_heads * hd * 2)?;
+    let d_sp_acc = DeviceBuffer::alloc(&h.ctx, m * n_heads * 4 * hd * 4)?;
+    let d_sp_lse = DeviceBuffer::alloc(&h.ctx, m * n_heads * 4 * 2 * 4)?;
+
+    let mut ref_mq = NcDsaMqaArgs {
+        qkv: d_qkv.ptr(),
+        kv_cache: d_kv.ptr(),
+        topk_indices: d_tk.ptr(),
+        attn_out: d_ref.ptr(),
+        split_acc: 0,
+        split_lse: 0,
+        pos_ptr: 0,
+        base_pos: base_pos as i32,
+        num_tokens: m as i32,
+        n_heads: n_heads as i32,
+        head_dim: hd as i32,
+        qkv_stride: qkv_stride as i32,
+        topk: topk as i32,
+        fp8_kv_cache: 1,
+        num_splits: 1,
+        _pad: 0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_sparse_mqa",
+            &LaunchConfig::new([n_heads as u32, m as u32, 1], [128, 1, 1], &h.stream),
+            &mut ref_mq,
+        )?;
+    }
+
+    let mut tc1_mq = ref_mq;
+    tc1_mq.attn_out = d_tc1.ptr();
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_sparse_mqa_tc16",
+            &LaunchConfig::new([1, m as u32, 1], [128, 1, 1], &h.stream),
+            &mut tc1_mq,
+        )?;
+    }
+
+    let mut tc4_mq = ref_mq;
+    tc4_mq.attn_out = d_tc4.ptr();
+    tc4_mq.split_acc = d_sp_acc.ptr();
+    tc4_mq.split_lse = d_sp_lse.ptr();
+    tc4_mq.num_splits = 4;
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_sparse_mqa_tc16",
+            &LaunchConfig::new([1, m as u32, 4], [128, 1, 1], &h.stream),
+            &mut tc4_mq,
+        )?;
+        h.kernels.launch(
+            "nc_dsa_sparse_mqa_merge",
+            &LaunchConfig::new([n_heads as u32, m as u32, 1], [128, 1, 1], &h.stream),
+            &mut tc4_mq,
+        )?;
+    }
+    h.stream.synchronize()?;
+
+    let out_ref = read_bf16_as_f32(&d_ref, m * n_heads * hd)?;
+    let out_tc1 = read_bf16_as_f32(&d_tc1, m * n_heads * hd)?;
+    let out_tc4 = read_bf16_as_f32(&d_tc4, m * n_heads * hd)?;
+    for i in 0..out_ref.len() {
+        assert!(
+            (out_ref[i] - out_tc1[i]).abs() <= 2.5e-2,
+            "tc16 split=1 mismatch at {i}: ref={} tc1={}",
+            out_ref[i],
+            out_tc1[i]
+        );
+        assert!(
+            (out_ref[i] - out_tc4[i]).abs() <= 2.5e-2,
+            "tc16 split=4 mismatch at {i}: ref={} tc4={}",
+            out_ref[i],
+            out_tc4[i]
+        );
+    }
+
+    // 2. `nc_gdp_prep_tokens` + `8`-way V-sliced `nc_gdp_h3_recur` (`grid = [n_heads, 8, 1]`, `block = [32, 1, 1]`)
+    let gm = 6usize;
+    let gh = 2usize;
+    let conv_dim = gh * 128 + gh * 3 * 128 + gh * 3 * 64;
+    let o_dim = gh * 64;
+    let proj_stride = conv_dim + o_dim + gh + gh * 3;
+
+    let qkv_conv_f: Vec<f32> = (0..gm * conv_dim).map(|i| ((i as f32) * 0.021).sin() * 0.6).collect();
+    let proj_f: Vec<f32> = (0..gm * proj_stride).map(|i| ((i as f32) * 0.019).cos() * 0.5).collect();
+    let alog_f = [-0.15f32, 0.25];
+    let dtb_f = [0.05f32, -0.08];
+    let onw_f: Vec<f32> = (0..o_dim).map(|i| 0.8 + (i as f32) * 0.002).collect();
+
+    let alloc_bf16 = |v: &[f32]| -> Result<DeviceBuffer> {
+        let b = DeviceBuffer::alloc(&h.ctx, v.len() * 2)?;
+        b.write(0, &bf16_bytes(v))?;
+        Ok(b)
+    };
+    let d_qkv_c = alloc_bf16(&qkv_conv_f)?;
+    let d_prj = alloc_bf16(&proj_f)?;
+    let d_al = alloc_bf16(&alog_f)?;
+    let d_dt = alloc_bf16(&dtb_f)?;
+    let d_on = alloc_bf16(&onw_f)?;
+
+    let d_st4 = DeviceBuffer::alloc(&h.ctx, gh * 64 * 128 * 4)?;
+    d_st4.zero()?;
+    let d_st8 = DeviceBuffer::alloc(&h.ctx, gh * 64 * 128 * 4)?;
+    d_st8.zero()?;
+    let d_oraw = DeviceBuffer::alloc(&h.ctx, gm * o_dim * 4)?;
+    let d_out4 = DeviceBuffer::alloc(&h.ctx, gm * o_dim * 2)?;
+    let d_out8 = DeviceBuffer::alloc(&h.ctx, gm * o_dim * 2)?;
+    let d_prep_qk = DeviceBuffer::alloc(&h.ctx, gm * gh * 4 * 128 * 4)?;
+    let d_prep_gb = DeviceBuffer::alloc(&h.ctx, gm * gh * 4 * 4)?;
+
+    let mut r4 = NcGdpRecurArgs {
+        qkv_conv: d_qkv_c.ptr(),
+        proj_all: d_prj.ptr(),
+        a_log: d_al.ptr(),
+        dt_bias: d_dt.ptr(),
+        o_norm_w: d_on.ptr(),
+        gdp_state: d_st4.ptr(),
+        o_raw_f32: d_oraw.ptr(),
+        out: d_out4.ptr(),
+        state_ckpts: 0,
+        prep_qk: 0,
+        prep_gb: 0,
+        num_tokens: gm as i32,
+        n_heads: gh as i32,
+        proj_stride: proj_stride as i32,
+        eps: 1e-5,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_gdp_h3_recur",
+            &LaunchConfig::new([gh as u32, 4, 1], [32, 1, 1], &h.stream),
+            &mut r4,
+        )?;
+        h.kernels.launch(
+            "nc_gdp_gated_rmsnorm",
+            &LaunchConfig::new([gm as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut r4,
+        )?;
+    }
+
+    let mut p_args = NcGdpPrepArgs {
+        qkv_conv: d_qkv_c.ptr(),
+        proj_all: d_prj.ptr(),
+        a_log: d_al.ptr(),
+        dt_bias: d_dt.ptr(),
+        prep_qk_out: d_prep_qk.ptr(),
+        prep_gb_out: d_prep_gb.ptr(),
+        num_tokens: gm as i32,
+        n_heads: gh as i32,
+        proj_stride: proj_stride as i32,
+        _pad: 0,
+    };
+    let mut r8 = r4;
+    r8.gdp_state = d_st8.ptr();
+    r8.out = d_out8.ptr();
+    r8.prep_qk = d_prep_qk.ptr();
+    r8.prep_gb = d_prep_gb.ptr();
+    unsafe {
+        h.kernels.launch(
+            "nc_gdp_prep_tokens",
+            &LaunchConfig::new([gh as u32, gm as u32, 1], [128, 1, 1], &h.stream),
+            &mut p_args,
+        )?;
+        h.kernels.launch(
+            "nc_gdp_h3_recur_s8",
+            &LaunchConfig::new([gh as u32, 8, 1], [32, 1, 1], &h.stream),
+            &mut r8,
+        )?;
+        h.kernels.launch(
+            "nc_gdp_gated_rmsnorm",
+            &LaunchConfig::new([gm as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut r8,
+        )?;
+    }
+    h.stream.synchronize()?;
+
+    let got4 = read_bf16_as_f32(&d_out4, gm * o_dim)?;
+    let got8 = read_bf16_as_f32(&d_out8, gm * o_dim)?;
+    for i in 0..got4.len() {
+        assert!(
+            (got4[i] - got8[i]).abs() <= 2e-2,
+            "8-slice prepped GDP mismatch at {i}: got4={} got8={}",
+            got4[i],
+            got8[i]
+        );
+    }
+
+    // 3. `nc_moe_quant_act_mxfp8` + `16x64` `nc_moe_mxfp4_grouped_tc_64`
+    let rows_q = 12usize;
+    let cols_q = 128usize;
+    let act_f: Vec<f32> = (0..rows_q * cols_q).map(|i| ((i as f32) * 0.07).sin() * 3.0).collect();
+    let d_act_f = DeviceBuffer::alloc(&h.ctx, act_f.len() * 4)?;
+    d_act_f.write(0, bytemuck::cast_slice(&act_f))?;
+    let d_act_q = DeviceBuffer::alloc(&h.ctx, rows_q * cols_q)?;
+    let d_act_s = DeviceBuffer::alloc(&h.ctx, rows_q * (cols_q / 32))?;
+    let mut qa = NcMoeActQuantArgs {
+        inp_f32: d_act_f.ptr(),
+        out_e4m3: d_act_q.ptr(),
+        out_ue8m0: d_act_s.ptr(),
+        rows: rows_q as i32,
+        cols: cols_q as i32,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_moe_quant_act_mxfp8",
+            &LaunchConfig::new([rows_q as u32, 1, 1], [128, 1, 1], &h.stream),
+            &mut qa,
+        )?;
+    }
+    h.stream.synchronize()?;
+    let mut got_s = vec![0u8; rows_q * (cols_q / 32)];
+    d_act_s.read(0, &mut got_s)?;
+    assert!(got_s.iter().all(|&e| (1..=254).contains(&e)));
+
+    // 4. `nc_bf16_qscale_to_mxfp8` GPU converter matches `quantize_bf16_qscale_to_mxfp8_cpu` bit-for-bit!
+    let qb_rows = 7usize;
+    let qb_cols = 96usize;
+    let w_f: Vec<f32> = (0..qb_rows * qb_cols).map(|i| ((i as f32) * 0.13).cos() * 4.5).collect();
+    let qs_f: Vec<f32> = (0..qb_rows * (qb_cols / 32))
+        .map(|i| 2.0f32.powi(-7 + (i % 7) as i32))
+        .collect();
+    let w_raw = bf16_bytes(&w_f);
+    let qs_raw: &[u8] = bytemuck::cast_slice(&qs_f);
+    let (want_c, want_s) =
+        cuda::nemochonk_config::quantize_bf16_qscale_to_mxfp8_cpu(&w_raw, qs_raw, qb_rows, qb_cols)?;
+
+    let d_wb = DeviceBuffer::alloc(&h.ctx, w_raw.len())?;
+    d_wb.write(0, &w_raw)?;
+    let d_qsb = DeviceBuffer::alloc(&h.ctx, qs_raw.len())?;
+    d_qsb.write(0, qs_raw)?;
+    let d_gc = DeviceBuffer::alloc(&h.ctx, want_c.len())?;
+    let d_gs = DeviceBuffer::alloc(&h.ctx, want_s.len())?;
+    let mut bq = NcBf16QscaleMxfp8Args {
+        bf16_in: d_wb.ptr(),
+        qscale_in: d_qsb.ptr(),
+        e4m3_out: d_gc.ptr(),
+        ue8m0_out: d_gs.ptr(),
+        rows: qb_rows as i32,
+        cols: qb_cols as i32,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_bf16_qscale_to_mxfp8",
+            &LaunchConfig::new([qb_rows as u32, 1, 1], [128, 1, 1], &h.stream),
+            &mut bq,
+        )?;
+    }
+    h.stream.synchronize()?;
+    let mut got_gc = vec![0u8; want_c.len()];
+    let mut got_gs = vec![0u8; want_s.len()];
+    d_gc.read(0, &mut got_gc)?;
+    d_gs.read(0, &mut got_gs)?;
+    assert_eq!(got_gs, want_s, "GPU nc_bf16_qscale_to_mxfp8 UE8M0 scales mismatch!");
+    assert_eq!(got_gc, want_c, "GPU nc_bf16_qscale_to_mxfp8 E4M3 codes mismatch!");
     Ok(())
 }

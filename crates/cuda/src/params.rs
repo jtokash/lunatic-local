@@ -1957,22 +1957,40 @@ const _: () = assert!(std::mem::size_of::<NcGdpConvArgs>() == 56);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct NcGdpPrepArgs {
+    pub qkv_conv: DPtr,    // const bf16* [num_tokens, conv_dim]
+    pub proj_all: DPtr,    // const bf16* [num_tokens, proj_stride]
+    pub a_log: DPtr,       // const bf16* [n_heads]
+    pub dt_bias: DPtr,     // const bf16* [n_heads]
+    pub prep_qk_out: DPtr, // f32* [num_tokens, n_heads, 4, 128] ([k0, k1, k2, q_scaled])
+    pub prep_gb_out: DPtr, // f32* [num_tokens, n_heads, 4] ([g, beta0, beta1, beta2])
+    pub num_tokens: i32,
+    pub n_heads: i32,
+    pub proj_stride: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcGdpPrepArgs>() == 64);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NcGdpRecurArgs {
     pub qkv_conv: DPtr,    // const bf16* [num_tokens, conv_dim]
     pub proj_all: DPtr,    // const bf16* [num_tokens, proj_stride] (cols conv_dim.. hold gate|decay|beta)
     pub a_log: DPtr,       // const bf16* [n_heads]
     pub dt_bias: DPtr,     // const bf16* [n_heads]
     pub o_norm_w: DPtr,    // const bf16* [n_heads * 64]
-    pub gdp_state: DPtr,   // f32* [n_heads * 4, 64, 32] (coalesced 4-way V-sliced layout)
+    pub gdp_state: DPtr,   // f32* [n_heads * 8, 32, 32] (or [n_heads * 4, 64, 32])
     pub o_raw_f32: DPtr,   // f32* [num_tokens, n_heads * 64] (pre-RMSNorm gated readout)
     pub out: DPtr,         // bf16* [num_tokens, n_heads * 64]
-    pub state_ckpts: DPtr, // optional f32* [num_tokens - 1, n_heads * 4, 64, 32] (0 to skip)
+    pub state_ckpts: DPtr, // optional f32* [num_tokens - 1, n_heads * 8, 32, 32] (0 to skip)
+    pub prep_qk: DPtr,     // optional const f32* [num_tokens, n_heads, 4, 128] (0 => inline norm)
+    pub prep_gb: DPtr,     // optional const f32* [num_tokens, n_heads, 4] (0 => inline norm)
     pub num_tokens: i32,
     pub n_heads: i32,
     pub proj_stride: i32,
     pub eps: f32,
 }
-const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 88);
+const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 104);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2101,6 +2119,17 @@ const _: () = assert!(std::mem::size_of::<NcMoeGroupBuildArgs>() == 48);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct NcMoeActQuantArgs {
+    pub inp_f32: DPtr,   // const f32* [rows, cols]
+    pub out_e4m3: DPtr,  // u8* [rows, cols]
+    pub out_ue8m0: DPtr, // u8* [rows, cols / 32]
+    pub rows: i32,
+    pub cols: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcMoeActQuantArgs>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NcMoeMxfp4Args {
     pub inp_f32: DPtr,        // const f32* ([M, in_dim] if is_w1==1 else [M * top_k, in_dim])
     pub weights_u8: DPtr,     // const u8* [E, out_dim, in_dim / 2]
@@ -2111,6 +2140,8 @@ pub struct NcMoeMxfp4Args {
     pub tile_map: DPtr,       // const int2* [max_tiles] (grouped TC path)
     pub num_tiles_ptr: DPtr,  // const i32* [1] (grouped TC path)
     pub out_f32: DPtr,        // f32* [M * top_k, out_dim]
+    pub act_e4m3: DPtr,       // optional const u8* ([M, in_dim] or [M * top_k, in_dim]) (pre-quantized)
+    pub act_ue8m0: DPtr,      // optional const u8* ([M, in_dim/32] or [M * top_k, in_dim/32])
     pub num_tokens: i32,
     pub top_k: i32,
     pub out_dim: i32,
@@ -2118,7 +2149,19 @@ pub struct NcMoeMxfp4Args {
     pub is_w1: i32,
     pub clamp_scale: f32,
 }
-const _: () = assert!(std::mem::size_of::<NcMoeMxfp4Args>() == 96);
+const _: () = assert!(std::mem::size_of::<NcMoeMxfp4Args>() == 112);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NcBf16QscaleMxfp8Args {
+    pub bf16_in: DPtr,   // const bf16* [rows, cols]
+    pub qscale_in: DPtr, // const f32* [rows, cols / 32]
+    pub e4m3_out: DPtr,  // u8* [rows, cols]
+    pub ue8m0_out: DPtr, // u8* [rows, cols / 32]
+    pub rows: i32,
+    pub cols: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcBf16QscaleMxfp8Args>() == 40);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2204,6 +2247,7 @@ impl_kargs!(
     NcClampRelu2Args,
     NcLayerNormArgs,
     NcGdpConvArgs,
+    NcGdpPrepArgs,
     NcGdpRecurArgs,
     NcDsaKvWriteArgs,
     NcDsaIndexerScoreArgs,
@@ -2212,7 +2256,9 @@ impl_kargs!(
     NcDsaMqaArgs,
     NcMoeRouterArgs,
     NcMoeGroupBuildArgs,
+    NcMoeActQuantArgs,
     NcMoeMxfp4Args,
+    NcBf16QscaleMxfp8Args,
     NcMoeReduceNormArgs,
     NcMtpFuseNormCatArgs,
     NcPlainAddRmsNormArgs,

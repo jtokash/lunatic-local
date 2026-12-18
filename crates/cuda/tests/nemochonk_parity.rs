@@ -277,5 +277,41 @@ fn nemochonk_agentic_multiturn_append_lcp_snapback_and_5gram_context_burst_are_b
         true
     })?;
     assert_eq!(got_rich, want_rich, "5-gram context burst + MTP diverged from M=1!");
+
+    // 5. `[/THINK]` (`token == 35`) mid-turn prefix checkpoint:
+    // Simulate Turn 1 prefill ending with `[THINK]` trace + token `35` (`[/THINK]`) generated / fed,
+    // followed by Turn 2 where an OpenAI client mutates `[CALL_ID]` right after `35`!
+    let mut t1_prompt = vec![1u32, 3, 24, 21, 22, 23, 34, 41, 42];
+    let mut g1 = Vec::new();
+    runner.clear_prefix_cache();
+    runner.reset()?;
+    // Feed a prompt that ends right before `35`, then force-step across `[35, 9, 44, 45]` via Turn 1 + Turn 2:
+    t1_prompt.push(35);
+    runner.generate_stream(&t1_prompt, 4, None, &mut |t| {
+        g1.push(t);
+        true
+    })?;
+    // Turn 2 mutates tokens right after `35` (`[TOOL_CALLS][CALL_ID]...` instead of `g1`):
+    let mut t2_mutated = t1_prompt.clone();
+    t2_mutated.extend_from_slice(&[9, 50, 51, 10, 52, 11]);
+    let mut g2_warm = Vec::new();
+    let st_mut = runner.generate_stream(&t2_mutated, 4, None, &mut |t| {
+        g2_warm.push(t);
+        true
+    })?;
+    assert!(
+        st_mut.cached_tokens >= t1_prompt.len(),
+        "expected cached_tokens >= {} after mutated tool_call_id, got {}",
+        t1_prompt.len(),
+        st_mut.cached_tokens
+    );
+    runner.clear_prefix_cache();
+    runner.reset()?;
+    let mut g2_cold = Vec::new();
+    runner.generate_stream(&t2_mutated, 4, None, &mut |t| {
+        g2_cold.push(t);
+        true
+    })?;
+    assert_eq!(g2_warm, g2_cold, "post-[/THINK] mutated tool_call_id warm hit diverged from cold!");
     Ok(())
 }
