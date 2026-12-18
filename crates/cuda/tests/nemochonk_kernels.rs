@@ -10,8 +10,8 @@ use cuda::nemochonk_config::{
 };
 use cuda::params::{
     NcClampRelu2Args, NcDsaIndexerScoreArgs, NcDsaKvWriteArgs, NcDsaMqaArgs, NcDsaTopkArgs,
-    NcEmbedWideArgs, NcGdpConvArgs, NcGdpRecurArgs, NcLayerNormArgs, NcMoeGroupBuildArgs,
-    NcMoeMxfp4Args, NcMoeReduceNormArgs, NcMoeRouterArgs, NcWideResArgs,
+    NcDsaTopkParArgs, NcEmbedWideArgs, NcGdpConvArgs, NcGdpRecurArgs, NcLayerNormArgs,
+    NcMoeGroupBuildArgs, NcMoeMxfp4Args, NcMoeReduceNormArgs, NcMoeRouterArgs, NcWideResArgs,
 };
 use cuda::runtime::{
     init, kernel_names_from_elf, Context, Device, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream,
@@ -91,7 +91,12 @@ fn nemochonk_ops_cubin_is_embedded_for_each_build_target() -> Result<()> {
         "nc_gdp_gated_rmsnorm",
         "nc_dsa_kv_indexer_write",
         "nc_dsa_indexer_scores",
+        "nc_dsa_indexer_scores_tc",
         "nc_dsa_topk_select",
+        "nc_dsa_topk_par_hist",
+        "nc_dsa_topk_par_pick_b16",
+        "nc_dsa_topk_par_emit",
+        "nc_dsa_topk_par_finish",
         "nc_dsa_sparse_mqa",
         "nc_moe_router_topk",
         "nc_moe_mxfp4_decode",
@@ -977,6 +982,183 @@ fn latent_mxfp4_moe_decode_and_grouped_prefill_match_cpu() -> Result<()> {
                 want_norm[i].to_f32()
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn dsa_fp8_indexer_tc_and_64sm_parallel_long_ctx_topk_match_oracle() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()) };
+
+    // Part A: `nc_dsa_indexer_scores_tc` (`m = 20` at `base_pos = 16`, `max_seq_kv = 40`) vs scalar `nc_dsa_indexer_scores`
+    let max_seq = 40usize;
+    let base_pos = 16usize;
+    let m = 20usize;
+    let dsa_h = 4usize;
+    let dsa_hd = 128usize;
+
+    let mut iq_u8 = vec![0u8; m * dsa_h * dsa_hd];
+    for (i, b) in iq_u8.iter_mut().enumerate() {
+        *b = f32_to_e4m3_rtne((((i as f32) * 0.17).sin()) * 8.0);
+    }
+    let iw_f: Vec<f32> = (0..m * dsa_h).map(|i| ((i as f32) * 0.31).cos() * 0.5).collect();
+    let mut idx_cache = vec![0u8; max_seq * 132];
+    for s in 0..max_seq {
+        let row: Vec<f32> = (0..dsa_hd).map(|d| (((s * 131 + d) as f32) * 0.09).sin() * 4.0).collect();
+        let packed = cpu_pack_dsa_indexer_key_row(&row);
+        idx_cache[s * 132..(s + 1) * 132].copy_from_slice(&packed);
+    }
+
+    let d_iq = DeviceBuffer::alloc(&h.ctx, iq_u8.len())?;
+    d_iq.write(0, &iq_u8)?;
+    let d_iw = DeviceBuffer::alloc(&h.ctx, iw_f.len() * 4)?;
+    d_iw.write(0, bytemuck::cast_slice(&iw_f))?;
+    let d_idx = DeviceBuffer::alloc(&h.ctx, idx_cache.len())?;
+    d_idx.write(0, &idx_cache)?;
+    let d_sc_ref = DeviceBuffer::alloc(&h.ctx, m * max_seq * 4)?;
+    let d_sc_tc = DeviceBuffer::alloc(&h.ctx, m * max_seq * 4)?;
+
+    let mut ref_args = NcDsaIndexerScoreArgs {
+        iq_fp8: d_iq.ptr(),
+        iw_scaled: d_iw.ptr(),
+        idx_cache: d_idx.ptr(),
+        scores_out: d_sc_ref.ptr(),
+        pos_ptr: 0,
+        base_pos: base_pos as i32,
+        num_tokens: m as i32,
+        max_seq_kv: max_seq as i32,
+        dsa_n_heads: dsa_h as i32,
+        dsa_head_dim: dsa_hd as i32,
+        _pad: 0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_indexer_scores",
+            &LaunchConfig::new([(max_seq as u32).div_ceil(128), m as u32, 1], [128, 1, 1], &h.stream),
+            &mut ref_args,
+        )?;
+    }
+
+    let mut tc_args = ref_args;
+    tc_args.scores_out = d_sc_tc.ptr();
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_indexer_scores_tc",
+            &LaunchConfig::new([(max_seq as u32).div_ceil(32), (m as u32).div_ceil(4), 1], [128, 1, 1], &h.stream),
+            &mut tc_args,
+        )?;
+    }
+    h.stream.synchronize()?;
+
+    let got_ref = read_f32(&d_sc_ref, m * max_seq)?;
+    let got_tc = read_f32(&d_sc_tc, m * max_seq)?;
+    for t in 0..m {
+        for s in 0..max_seq {
+            let r = got_ref[t * max_seq + s];
+            let c = got_tc[t * max_seq + s];
+            if s > base_pos + t {
+                assert!(r.is_infinite() && r.is_sign_negative());
+                assert!(c.is_infinite() && c.is_sign_negative(), "t={t} s={s} expected -inf, got {c}");
+            } else {
+                assert!(
+                    (r - c).abs() <= 1e-2,
+                    "tc indexer mismatch t={t} s={s}: ref={r} tc={c}"
+                );
+            }
+        }
+    }
+
+    // Part B: 64-SM parallel long-context Top-K (`valid_len = 8192 + m`, `topk = 64`, including deliberate score ties!)
+    let stride = 8200usize;
+    let base_long = 8191usize;
+    let m_long = 3usize;
+    let topk_long = 64usize;
+    let mut scores_host = vec![-1e9f32; m_long * stride];
+    for t in 0..m_long {
+        let vlen = base_long + t + 1;
+        for s in 0..vlen {
+            // Quantize to 256 discrete levels so many ties occur around the top-64 threshold!
+            let q = (((s * 73 + t * 19) % 257) as f32 - 128.0) * 0.125;
+            scores_host[t * stride + s] = q;
+        }
+    }
+    let d_scores = DeviceBuffer::alloc(&h.ctx, scores_host.len() * 4)?;
+    d_scores.write(0, bytemuck::cast_slice(&scores_host))?;
+    let d_topk_serial = DeviceBuffer::alloc(&h.ctx, m_long * topk_long * 4)?;
+    let d_topk_par = DeviceBuffer::alloc(&h.ctx, m_long * topk_long * 4)?;
+
+    let mut ser_args = NcDsaTopkArgs {
+        scores: d_scores.ptr(),
+        topk_out: d_topk_serial.ptr(),
+        pos_ptr: 0,
+        base_pos: base_long as i32,
+        num_tokens: m_long as i32,
+        score_stride: stride as i32,
+        topk: topk_long as i32,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_topk_select",
+            &LaunchConfig::new([m_long as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut ser_args,
+        )?;
+    }
+
+    let d_hist16 = DeviceBuffer::alloc(&h.ctx, m_long * 65536 * 4)?;
+    d_hist16.zero_async(&h.stream)?;
+    let d_b16_state = DeviceBuffer::alloc(&h.ctx, m_long * 16)?; // [b16, write_cnt, tie_cnt, rem_k] per row
+    d_b16_state.zero_async(&h.stream)?;
+    let max_ties = 8192usize;
+    let d_tie_ords = DeviceBuffer::alloc(&h.ctx, m_long * max_ties * 4)?;
+    let d_tie_idxs = DeviceBuffer::alloc(&h.ctx, m_long * max_ties * 4)?;
+
+    let mut par_args = NcDsaTopkParArgs {
+        scores: d_scores.ptr(),
+        hist16: d_hist16.ptr(),
+        b16_state: d_b16_state.ptr(),
+        tie_ords: d_tie_ords.ptr(),
+        tie_idxs: d_tie_idxs.ptr(),
+        topk_out: d_topk_par.ptr(),
+        pos_ptr: 0,
+        base_pos: base_long as i32,
+        num_tokens: m_long as i32,
+        score_stride: stride as i32,
+        topk: topk_long as i32,
+        max_ties: max_ties as i32,
+        _pad: 0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_topk_par_hist",
+            &LaunchConfig::new([64, m_long as u32, 1], [256, 1, 1], &h.stream),
+            &mut par_args,
+        )?;
+        h.kernels.launch(
+            "nc_dsa_topk_par_pick_b16",
+            &LaunchConfig::new([m_long as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut par_args,
+        )?;
+        h.kernels.launch(
+            "nc_dsa_topk_par_emit",
+            &LaunchConfig::new([64, m_long as u32, 1], [256, 1, 1], &h.stream),
+            &mut par_args,
+        )?;
+        h.kernels.launch(
+            "nc_dsa_topk_par_finish",
+            &LaunchConfig::new([m_long as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut par_args,
+        )?;
+    }
+    h.stream.synchronize()?;
+
+    let mut ser_ids = read_i32(&d_topk_serial, m_long * topk_long)?;
+    let mut par_ids = read_i32(&d_topk_par, m_long * topk_long)?;
+    for t in 0..m_long {
+        let a = &mut ser_ids[t * topk_long..(t + 1) * topk_long];
+        let b = &mut par_ids[t * topk_long..(t + 1) * topk_long];
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b, "64-SM parallel top-k set mismatch at t={t}");
     }
     Ok(())
 }

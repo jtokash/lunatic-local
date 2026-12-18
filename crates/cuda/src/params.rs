@@ -2030,6 +2030,25 @@ const _: () = assert!(std::mem::size_of::<NcDsaTopkArgs>() == 40);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct NcDsaTopkParArgs {
+    pub scores: DPtr,    // const f32* [num_tokens, score_stride]
+    pub hist16: DPtr,    // u32* [num_tokens, 65536]
+    pub b16_state: DPtr, // i32* [num_tokens, 4] ([chosen_b16, write_cnt, tie_cnt, _])
+    pub tie_ords: DPtr,  // u32* [num_tokens, max_ties]
+    pub tie_idxs: DPtr,  // i32* [num_tokens, max_ties]
+    pub topk_out: DPtr,  // i32* [num_tokens, topk]
+    pub pos_ptr: DPtr,   // const i32* [1] (0 => base_pos)
+    pub base_pos: i32,
+    pub num_tokens: i32,
+    pub score_stride: i32,
+    pub topk: i32,
+    pub max_ties: i32,
+    pub _pad: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcDsaTopkParArgs>() == 80);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct NcDsaMqaArgs {
     pub qkv: DPtr,          // const bf16* [num_tokens, qkv_stride]
     pub kv_cache: DPtr,     // const u8* [max_ctx, 528] or const bf16* [max_ctx, 512]
@@ -2185,6 +2204,7 @@ impl_kargs!(
     NcDsaKvWriteArgs,
     NcDsaIndexerScoreArgs,
     NcDsaTopkArgs,
+    NcDsaTopkParArgs,
     NcDsaMqaArgs,
     NcMoeRouterArgs,
     NcMoeGroupBuildArgs,

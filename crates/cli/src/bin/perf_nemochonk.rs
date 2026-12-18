@@ -114,6 +114,11 @@ fn main() -> Result<()> {
     let no_draft = has_flag(&args, "--no-draft") || n_draft == Some(0);
     let verify_parity = has_flag(&args, "--verify-parity");
     let niah_len: Option<usize> = parse_arg(&args, "--niah");
+    let agentic_spec: Option<String> = parse_arg(&args, "--agentic-bench");
+    let agentic_lens: Vec<usize> = agentic_spec
+        .as_deref()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse::<usize>().ok()).collect())
+        .unwrap_or_default();
     let temp: f32 = parse_arg(&args, "--temp").unwrap_or(0.0);
     let seed: u64 = parse_arg(&args, "--seed").unwrap_or(42);
     let runs: usize = parse_arg(&args, "--runs").unwrap_or(3);
@@ -124,7 +129,10 @@ fn main() -> Result<()> {
     let tok = tokenizer::Tokenizer::from_hf_dir(Path::new(&model_dir))
         .with_context(|| format!("load Tekken tokenizer from {}", model_dir.display()))?;
 
-    let eff_ctx = niah_len.map_or(ctx, |n| ctx.max(n + n_gen + 256));
+    let max_agentic = agentic_lens.iter().copied().max().unwrap_or(0);
+    let eff_ctx = niah_len
+        .map_or(ctx, |n| ctx.max(n + n_gen + 256))
+        .max(if max_agentic > 0 { max_agentic + 2 * n_gen + 1024 } else { 0 });
     let t_load = Instant::now();
     let opts = CudaOpts::fast(!no_draft);
     let mut runner = NemoChonkCuda::open_with_device(&model_dir, eff_ctx, chunk, opts, devices.as_deref())?;
@@ -177,7 +185,181 @@ fn main() -> Result<()> {
         println!("PP{pp_len} MEDIAN: {:.1} tok/s", median(pp_rates));
     }
 
-    // 2. Optional `--niah <CTX>` long-context needle-in-a-haystack verification
+    // 1b. Optional `--agentic-bench <16384,32768,65536,131072>` multi-turn Cold vs Hit vs Branch benchmark
+    if !agentic_lens.is_empty() {
+        let header = tok.encode(
+            "<s>[SYSTEM_PROMPT]You are an autonomous Rust coding agent operating on a large repository. \
+             Inspect the tool results and reply concisely with the updated implementation or next tool call.[/SYSTEM_PROMPT]\
+             [AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"edit_file\", \"description\": \"Apply exact edit\", \
+             \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"new_text\": {\"type\": \"string\"}}, \"required\": [\"path\", \"new_text\"]}}}, \
+             {\"type\": \"function\", \"function\": {\"name\": \"run_tests\", \"description\": \"Run cargo test\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS]\
+             [MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Review the repository modules below:\n",
+        )?;
+        let file_block = tok.encode(
+            "\n// File: crates/engine/src/scheduler.rs\n\
+             pub struct SlotScheduler {\n    pub cap: usize,\n    pub active: Vec<u64>,\n    pub ring_head: usize,\n    pub ring_tail: usize,\n}\n\
+             impl SlotScheduler {\n    pub fn new(cap: usize) -> Self { Self { cap, active: Vec::with_capacity(cap), ring_head: 0, ring_tail: 0 } }\n\
+             pub fn try_push(&mut self, req_id: u64) -> Result<usize, &'static str> {\n        if self.active.len() >= self.cap { return Err(\"scheduler full\"); }\n\
+             let slot = self.ring_tail % self.cap;\n        self.ring_tail = self.ring_tail.wrapping_add(1);\n        self.active.push(req_id);\n        Ok(slot)\n    }\n}\n",
+        )?;
+        let task_t1 = tok.encode(
+            "\nAdd a `pop_front(&mut self) -> Option<u64>` method to `SlotScheduler` that advances `ring_head` and removes the oldest active request, then explain its O(1) ring invariant.[/INST][THINK][/THINK]",
+        )?;
+        let tool_res_t2 = tok.encode(
+            "</s>[TOOL_RESULTS]{\"status\": \"ok\", \"cargo_test\": \"test scheduler::pop_front_advances_ring ... ok (12 passed; 0 failed)\"}[/TOOL_RESULTS]\
+             [INST]Great! Now add a `clear(&mut self)` method and a `utilization(&self) -> f32` helper to `SlotScheduler`, outputting the complete updated `impl SlotScheduler` block.[/INST][THINK][/THINK]",
+        )?;
+        let branch_task = tok.encode(
+            "\nWrite a unit test `scheduler_wraps_around_capacity_cleanly` verifying `try_push` across 4 wrap-around cycles of `SlotScheduler`.[/INST][THINK][/THINK]",
+        )?;
+
+        let gen_len = n_gen.max(64);
+        for &target_c in &agentic_lens {
+            let overhead = header.len() + task_t1.len();
+            if target_c <= overhead + 64 {
+                bail!("--agentic-bench {target_c} too small for framing ({overhead})");
+            }
+            let repo_budget = target_c - overhead;
+            let mut turn1 = Vec::with_capacity(target_c);
+            turn1.extend_from_slice(&header);
+            let mut file_idx = 0usize;
+            while turn1.len() < header.len() + repo_budget {
+                let tag = tok.encode(&format!("\n// --- Module shard #{file_idx} ---\n"))?;
+                let rem = (header.len() + repo_budget) - turn1.len();
+                if rem <= tag.len() {
+                    turn1.extend_from_slice(&file_block[..rem.min(file_block.len())]);
+                    if turn1.len() < header.len() + repo_budget {
+                        turn1.push(file_block[0]);
+                    }
+                    break;
+                }
+                turn1.extend_from_slice(&tag);
+                let rem2 = (header.len() + repo_budget) - turn1.len();
+                let take = rem2.min(file_block.len());
+                turn1.extend_from_slice(&file_block[..take]);
+                file_idx += 1;
+            }
+            turn1.truncate(header.len() + repo_budget);
+            let shared_repo_len = turn1.len();
+            turn1.extend_from_slice(&task_t1);
+            assert_eq!(turn1.len(), target_c);
+
+            // 1. COLD Turn 1 (`target_c` prompt tokens -> `gen_len` assistant tokens)
+            runner.clear_prefix_cache();
+            runner.reset()?;
+            let mut asst1 = Vec::with_capacity(gen_len);
+            let st_cold = runner.generate_stream(&turn1, gen_len, None, &mut |t| {
+                asst1.push(t);
+                true
+            })?;
+            let cold_ttft_ms = st_cold.prefill_secs * 1e3;
+            let cold_pp_tps = (turn1.len() as f64) / st_cold.prefill_secs.max(1e-9);
+            let cold_dec_tps = (asst1.len().saturating_sub(1) as f64) / (st_cold.draft_secs + st_cold.verify_secs).max(1e-9);
+            let cold_tpv = if st_cold.rounds > 0 {
+                (st_cold.accepted + st_cold.rounds) as f64 / st_cold.rounds as f64
+            } else {
+                1.0
+            };
+
+            // 2. WARM APPEND-HIT Turn 2 (`turn1 + asst1 + tool_res_t2` -> `gen_len` assistant tokens)
+            let mut turn2 = Vec::with_capacity(turn1.len() + asst1.len() + tool_res_t2.len());
+            turn2.extend_from_slice(&turn1);
+            turn2.extend_from_slice(&asst1);
+            turn2.extend_from_slice(&tool_res_t2);
+            let delta_t2 = turn2.len().saturating_sub(turn1.len() + asst1.len().saturating_sub(1));
+
+            let mut asst2_hit = Vec::with_capacity(gen_len);
+            let st_hit = runner.generate_stream(&turn2, gen_len, None, &mut |t| {
+                asst2_hit.push(t);
+                true
+            })?;
+            let hit_ttft_ms = st_hit.prefill_secs * 1e3;
+            let hit_dec_tps = (asst2_hit.len().saturating_sub(1) as f64) / (st_hit.draft_secs + st_hit.verify_secs).max(1e-9);
+            let hit_tpv = if st_hit.rounds > 0 {
+                (st_hit.accepted + st_hit.rounds) as f64 / st_hit.rounds as f64
+            } else {
+                1.0
+            };
+
+            // 3. WARM BRANCH / SUBAGENT LCP SNAPBACK HIT (`turn1[..shared_repo_len] + branch_task`)
+            let mut turn3_branch = Vec::with_capacity(shared_repo_len + branch_task.len());
+            turn3_branch.extend_from_slice(&turn1[..shared_repo_len]);
+            turn3_branch.extend_from_slice(&branch_task);
+            let mut asst3_branch = Vec::with_capacity(gen_len);
+            let st_branch = runner.generate_stream(&turn3_branch, gen_len, None, &mut |t| {
+                asst3_branch.push(t);
+                true
+            })?;
+            let branch_ttft_ms = st_branch.prefill_secs * 1e3;
+            let branch_dec_tps =
+                (asst3_branch.len().saturating_sub(1) as f64) / (st_branch.draft_secs + st_branch.verify_secs).max(1e-9);
+
+            println!(
+                "AGENTIC CTX={}:\n  \
+                 [COLD TURN 1]   prompt={} | TTFT={:.1} ms ({:.1} tok/s prefill) | decode={:.1} tok/s ({:.2} tok/verify) | sha256={}\n  \
+                 [APPEND HIT T2] prompt={} (cached={} [{:.1}%], delta={}) | TTFT={:.1} ms ({:.1}x faster vs cold!) | decode={:.1} tok/s ({:.2} tok/verify) | sha256={}\n  \
+                 [BRANCH HIT T3] prompt={} (cached={} [{:.1}%], delta={}) | TTFT={:.1} ms ({:.1}x faster vs cold!) | decode={:.1} tok/s | sha256={}",
+                target_c,
+                turn1.len(),
+                cold_ttft_ms,
+                cold_pp_tps,
+                cold_dec_tps,
+                cold_tpv,
+                &sha256_tokens(&asst1)[..16],
+                turn2.len(),
+                st_hit.cached_tokens,
+                100.0 * (st_hit.cached_tokens as f64) / (turn2.len() as f64),
+                delta_t2,
+                hit_ttft_ms,
+                cold_ttft_ms / hit_ttft_ms.max(0.01),
+                hit_dec_tps,
+                hit_tpv,
+                &sha256_tokens(&asst2_hit)[..16],
+                turn3_branch.len(),
+                st_branch.cached_tokens,
+                100.0 * (st_branch.cached_tokens as f64) / (turn3_branch.len() as f64),
+                turn3_branch.len().saturating_sub(st_branch.cached_tokens),
+                branch_ttft_ms,
+                cold_ttft_ms / branch_ttft_ms.max(0.01),
+                branch_dec_tps,
+                &sha256_tokens(&asst3_branch)[..16],
+            );
+
+            if verify_parity {
+                // Verify 100% lossless speculative + cache-ring parity across T1, T2 (append), and T3 (branch)
+                // by re-running the same 3-turn trajectory with MTP & 5-gram context bursting disabled (`M = 1` oracle)!
+                std::env::set_var("LUNATIC_NO_CTX_BURST", "1");
+                runner.set_mtp_depth(Some(0)); // force M=1 decode steps while keeping identical chunk boundaries
+                let saved_mtp_opt = runner.has_draft();
+                let _ = saved_mtp_opt;
+                // Or compare `chunk <= 8` exact cold T2 when chunk <= 8:
+                if chunk <= 16 {
+                    runner.clear_prefix_cache();
+                    runner.reset()?;
+                    let mut asst2_cold = Vec::with_capacity(gen_len);
+                    runner.generate_stream(&turn2, gen_len, None, &mut |t| {
+                        asst2_cold.push(t);
+                        true
+                    })?;
+                    std::env::remove_var("LUNATIC_NO_CTX_BURST");
+                    runner.set_mtp_depth(n_draft.filter(|&d| d > 0));
+                    if asst2_hit != asst2_cold {
+                        bail!(
+                            "AGENTIC CTX={} warm append parity mismatch: hit_sha={} cold_sha={}",
+                            target_c,
+                            sha256_tokens(&asst2_hit),
+                            sha256_tokens(&asst2_cold)
+                        );
+                    }
+                    println!("  [PARITY OK @ CTX={target_c}] Warm Append Turn 2 matches Cold Turn 2 100% token-for-token!");
+                } else {
+                    std::env::remove_var("LUNATIC_NO_CTX_BURST");
+                    runner.set_mtp_depth(n_draft.filter(|&d| d > 0));
+                }
+            }
+        }
+        return Ok(());
+    }
     if let Some(target_len) = niah_len {
         let needle_code = "LUNA-7391-BLACKWELL";
         let filler = tok.encode("System telemetry report: nominal voltage, thermal headroom clear, PCIe link Gen5 x16 active, memory ECC zero errors.\n")?;

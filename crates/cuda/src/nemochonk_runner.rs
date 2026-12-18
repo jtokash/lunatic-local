@@ -349,6 +349,10 @@ struct NemoWorkspace {
     dsa_iw_scaled: DeviceBuffer, // f32  [max_batch, dsa_h]
     dsa_scores: DeviceBuffer,    // f32  [max_batch, max_ctx]
     dsa_topk: DeviceBuffer,      // i32  [max_batch, topk]
+    dsa_hist16: DeviceBuffer,    // u32  [MAX_SPEC_W, 65536] (self-resetting 64-SM long-ctx top-k histogram)
+    dsa_b16_state: DeviceBuffer, // i32  [MAX_SPEC_W, 4]
+    dsa_tie_ords: DeviceBuffer,  // u32  [MAX_SPEC_W, 8192]
+    dsa_tie_idxs: DeviceBuffer,  // i32  [MAX_SPEC_W, 8192]
     dsa_attn_out: DeviceBuffer,  // bf16 [max_batch, n_heads * hd]
     // Dense & Shared FFN workspace
     dense_h1: DeviceBuffer,      // bf16 [max_batch, max(hidden_dim, moe_hidden * n_shared)]
@@ -428,6 +432,7 @@ pub struct NemoChonkCuda {
     suffix: NemoSuffixTable,
     allow_overlap: bool,
     allow_cuda_graph: bool,
+    allow_pdl: bool,
 }
 
 impl NemoChonkCuda {
@@ -521,6 +526,7 @@ impl NemoChonkCuda {
         };
 
         let ws = Self::alloc_workspace(&ctx, &cfg, max_ctx, chunk_size)?;
+        ws.dsa_hist16.zero_async(&stream_main)?;
         let (free_vram, _) = ctx.mem_info().unwrap_or((0, 0));
         let per_ring_slot = gdp_slots
             .iter()
@@ -539,6 +545,7 @@ impl NemoChonkCuda {
 
         let allow_overlap = !is_integrated && !env_flag("LUNATIC_NO_MOE_OVERLAP");
         let allow_cuda_graph = !env_flag("LUNATIC_NO_CUDA_GRAPH");
+        let allow_pdl = sm.has_clusters() && !env_flag("INK_NO_PDL");
         // Tekken v15 orders BPE tokens 1000..262143 strictly by merge frequency rank; rows 0..65536
         // hold all 1000 control tokens + top 64536 BPE merges (`4x` faster MTP draft argmax!).
         let mtp_draft_vocab = if env_flag("LUNATIC_MTP_FULL_VOCAB") {
@@ -587,6 +594,7 @@ impl NemoChonkCuda {
             suffix: NemoSuffixTable::new(),
             allow_overlap,
             allow_cuda_graph,
+            allow_pdl,
         })
     }
 
@@ -639,6 +647,10 @@ impl NemoChonkCuda {
             dsa_iw_scaled: a(max_batch * cfg.dsa_n_heads * 4)?,
             dsa_scores: a(max_batch * max_ctx * 4)?,
             dsa_topk: a(max_batch * max_topk * 4)?,
+            dsa_hist16: a(MAX_SPEC_W * 65536 * 4)?,
+            dsa_b16_state: a(MAX_SPEC_W * 16)?,
+            dsa_tie_ords: a(MAX_SPEC_W * 8192 * 4)?,
+            dsa_tie_idxs: a(MAX_SPEC_W * 8192 * 4)?,
             dsa_attn_out: a(max_batch * cfg.n_heads * cfg.head_dim * 2)?,
             dense_h1: a(max_batch * max_ffn_h * 2)?,
             moe_gate_down: a(max_batch * (cfg.moe_num_experts + cfg.moe_latent_dim).max(1) * 2)?,
@@ -777,6 +789,13 @@ impl NemoChonkCuda {
         }
     }
 
+    #[inline]
+    fn cfg_pdl<'a>(&self, grid: [u32; 3], block: [u32; 3], stream: &'a Stream, m: usize) -> LaunchConfig<'a> {
+        let mut lc = LaunchConfig::new(grid, block, stream);
+        lc.pdl = self.allow_pdl && m <= 8;
+        lc
+    }
+
     fn launch_gdp_mixer(
         &self,
         gdp: &NemoGdpGpu,
@@ -816,7 +835,7 @@ impl NemoChonkCuda {
         unsafe {
             self.kernels.launch(
                 "nc_gdp_causal_conv1d",
-                &LaunchConfig::new([(conv_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream_main),
+                &self.cfg_pdl([(conv_dim as u32).div_ceil(256), 1, 1], [256, 1, 1], &self.stream_main, m),
                 &mut c_args,
             )?;
         }
@@ -839,12 +858,12 @@ impl NemoChonkCuda {
         unsafe {
             self.kernels.launch(
                 "nc_gdp_h3_recur",
-                &LaunchConfig::new([self.cfg.gdp_v_heads as u32, 4, 1], [32, 1, 1], &self.stream_main),
+                &self.cfg_pdl([self.cfg.gdp_v_heads as u32, 4, 1], [32, 1, 1], &self.stream_main, m),
                 &mut r_args,
             )?;
             self.kernels.launch(
                 "nc_gdp_gated_rmsnorm",
-                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
+                &self.cfg_pdl([m as u32, 1, 1], [256, 1, 1], &self.stream_main, m),
                 &mut r_args,
             )?;
         }
@@ -882,7 +901,7 @@ impl NemoChonkCuda {
         unsafe {
             self.kernels.launch(
                 "nc_layernorm_bf16",
-                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
+                &self.cfg_pdl([m as u32, 1, 1], [256, 1, 1], &self.stream_main, m),
                 &mut ln,
             )?;
         }
@@ -949,29 +968,83 @@ impl NemoChonkCuda {
             dsa_head_dim: self.cfg.dsa_head_dim as i32,
             _pad: 0,
         };
-        unsafe {
-            self.kernels.launch(
-                "nc_dsa_indexer_scores",
-                &LaunchConfig::new([(seq_cap as u32).div_ceil(128), m as u32, 1], [128, 1, 1], &self.stream_main),
-                &mut sc,
-            )?;
+        if m >= 8 && self.cfg.dsa_n_heads == 4 && self.cfg.dsa_head_dim == 128 && !env_flag("LUNATIC_NO_TC_INDEXER") {
+            unsafe {
+                self.kernels.launch(
+                    "nc_dsa_indexer_scores_tc",
+                    &LaunchConfig::new(
+                        [(seq_cap as u32).div_ceil(32), (m as u32).div_ceil(4), 1],
+                        [128, 1, 1],
+                        &self.stream_main,
+                    ),
+                    &mut sc,
+                )?;
+            }
+        } else {
+            unsafe {
+                self.kernels.launch(
+                    "nc_dsa_indexer_scores",
+                    &LaunchConfig::new([(seq_cap as u32).div_ceil(128), m as u32, 1], [128, 1, 1], &self.stream_main),
+                    &mut sc,
+                )?;
+            }
         }
 
-        let mut tk = NcDsaTopkArgs {
-            scores: self.ws.dsa_scores.ptr(),
-            topk_out: self.ws.dsa_topk.ptr(),
-            pos_ptr,
-            base_pos: base_pos as i32,
-            num_tokens: m as i32,
-            score_stride: seq_cap as i32,
-            topk: topk as i32,
-        };
-        unsafe {
-            self.kernels.launch(
-                "nc_dsa_topk_select",
-                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
-                &mut tk,
-            )?;
+        if seq_cap > 4096 && m <= MAX_SPEC_W && !env_flag("LUNATIC_NO_PAR_TOPK") {
+            let mut pk = NcDsaTopkParArgs {
+                scores: self.ws.dsa_scores.ptr(),
+                hist16: self.ws.dsa_hist16.ptr(),
+                b16_state: self.ws.dsa_b16_state.ptr(),
+                tie_ords: self.ws.dsa_tie_ords.ptr(),
+                tie_idxs: self.ws.dsa_tie_idxs.ptr(),
+                topk_out: self.ws.dsa_topk.ptr(),
+                pos_ptr,
+                base_pos: base_pos as i32,
+                num_tokens: m as i32,
+                score_stride: seq_cap as i32,
+                topk: topk as i32,
+                max_ties: 8192,
+                _pad: 0,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "nc_dsa_topk_par_hist",
+                    &LaunchConfig::new([64, m as u32, 1], [256, 1, 1], &self.stream_main),
+                    &mut pk,
+                )?;
+                self.kernels.launch(
+                    "nc_dsa_topk_par_pick_b16",
+                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
+                    &mut pk,
+                )?;
+                self.kernels.launch(
+                    "nc_dsa_topk_par_emit",
+                    &LaunchConfig::new([64, m as u32, 1], [256, 1, 1], &self.stream_main),
+                    &mut pk,
+                )?;
+                self.kernels.launch(
+                    "nc_dsa_topk_par_finish",
+                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
+                    &mut pk,
+                )?;
+            }
+        } else {
+            let mut tk = NcDsaTopkArgs {
+                scores: self.ws.dsa_scores.ptr(),
+                topk_out: self.ws.dsa_topk.ptr(),
+                pos_ptr,
+                base_pos: base_pos as i32,
+                num_tokens: m as i32,
+                score_stride: seq_cap as i32,
+                topk: topk as i32,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "nc_dsa_topk_select",
+                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
+                    &mut tk,
+                )?;
+            }
         }
 
         let mut mq = NcDsaMqaArgs {
@@ -1049,7 +1122,7 @@ impl NemoChonkCuda {
         unsafe {
             self.kernels.launch(
                 "nc_moe_router_topk",
-                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], stream),
+                &self.cfg_pdl([m as u32, 1, 1], [256, 1, 1], stream, m),
                 &mut r_args,
             )?;
         }
@@ -1075,7 +1148,7 @@ impl NemoChonkCuda {
             unsafe {
                 self.kernels.launch(
                     "nc_moe_mxfp4_decode",
-                    &LaunchConfig::new([(hid as u32).div_ceil(16), (m * top_k) as u32, 1], [128, 1, 1], stream),
+                    &self.cfg_pdl([(hid as u32).div_ceil(32), (m * top_k) as u32, 1], [128, 1, 1], stream, m),
                     &mut m1,
                 )?;
             }
@@ -1099,7 +1172,7 @@ impl NemoChonkCuda {
             unsafe {
                 self.kernels.launch(
                     "nc_moe_mxfp4_decode",
-                    &LaunchConfig::new([(lat as u32).div_ceil(16), (m * top_k) as u32, 1], [128, 1, 1], stream),
+                    &self.cfg_pdl([(lat as u32).div_ceil(32), (m * top_k) as u32, 1], [128, 1, 1], stream, m),
                     &mut m2,
                 )?;
             }
@@ -1250,7 +1323,7 @@ impl NemoChonkCuda {
         unsafe {
             self.kernels.launch(
                 "nc_moe_reduce_rmsnorm",
-                &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], stream),
+                &self.cfg_pdl([m as u32, 1, 1], [128, 1, 1], stream, m),
                 &mut rn,
             )?;
         }
@@ -1287,7 +1360,7 @@ impl NemoChonkCuda {
         unsafe {
             self.kernels.launch(
                 "nc_clamped_relu2_bf16",
-                &LaunchConfig::new([(n_el as u32).div_ceil(256).min(1024), 1, 1], [256, 1, 1], &self.stream_main),
+                &self.cfg_pdl([(n_el as u32).div_ceil(256).min(1024), 1, 1], [256, 1, 1], &self.stream_main, m),
                 &mut act,
             )?;
         }
@@ -1367,7 +1440,7 @@ impl NemoChonkCuda {
             unsafe {
                 self.kernels.launch(
                     "nc_wide_write_read_rmsnorm",
-                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
+                    &self.cfg_pdl([m as u32, 1, 1], [256, 1, 1], &self.stream_main, m),
                     &mut w_pre,
                 )?;
             }
@@ -1543,7 +1616,7 @@ impl NemoChonkCuda {
         unsafe {
             self.kernels.launch(
                 "nc_wide_write_read_rmsnorm",
-                &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
+                &self.cfg_pdl([m as u32, 1, 1], [256, 1, 1], &self.stream_main, m),
                 &mut w_end,
             )
         }
@@ -2013,14 +2086,21 @@ impl NemoChonkCuda {
             }
         }
 
-        let periodic_step = 4096usize.max(self.chunk_size);
+        let periodic_step = (prompt.len() / 8).max(self.chunk_size);
+        let tail_anchor = prompt.len().saturating_sub(256.min(prompt.len() / 4));
+        let mut saved_tail_anchor = tail_anchor <= start || tail_anchor >= prompt.len();
         let mut next_periodic = ((start / periodic_step) + 1) * periodic_step;
         let mut cur = start;
         let mut last_chunk_len = 0usize;
         while cur < prompt.len() {
             let mut end = (cur + self.chunk_size).min(prompt.len());
-            if save_cache && next_periodic < prompt.len() && cur < next_periodic && end > next_periodic {
-                end = next_periodic;
+            if save_cache {
+                if !saved_tail_anchor && cur < tail_anchor && end > tail_anchor {
+                    end = tail_anchor;
+                }
+                if next_periodic < prompt.len() && cur < next_periodic && end > next_periodic {
+                    end = next_periodic;
+                }
             }
             let m = end - cur;
             let chunk_i32: Vec<i32> = prompt[cur..end].iter().map(|&t| t as i32).collect();
@@ -2052,14 +2132,18 @@ impl NemoChonkCuda {
                 }
             }
 
-            if save_cache && end < prompt.len() && end >= next_periodic {
+            if save_cache && end < prompt.len() && (end >= next_periodic || (!saved_tail_anchor && end == tail_anchor)) {
                 let ck_h_ptr = self.ws.normed_out.ptr() + ((m - 1) * dim_bytes) as u64;
-                // Note: at `end < prompt.len()`, `mtp_pos == end`; a restored prefix of len `end` expects `mtp_pos == end - 1`
                 let saved_mtp = self.mtp_pos;
                 self.mtp_pos = end.saturating_sub(1);
                 self.save_gpu_prefix_slot(&prompt[..end], ck_h_ptr, false)?;
                 self.mtp_pos = saved_mtp;
-                next_periodic = ((end / periodic_step) + 1) * periodic_step;
+                if end == tail_anchor {
+                    saved_tail_anchor = true;
+                }
+                if end >= next_periodic {
+                    next_periodic = ((end / periodic_step) + 1) * periodic_step;
+                }
             }
 
             cur = end;
