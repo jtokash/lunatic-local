@@ -517,7 +517,7 @@ fn qwen4_hc_ple_router_bf16_gdn_qsa_parity() {
         let y4 = read_f32(&gpu, &bo4, m * rows);
         if k == 256 {
             let packed = gpu.new_pipe(kernels::KQ_SPV, &[&bc, &bp, &bq, &bs, &bo4], 8, 256,
-                &[(0, fmt), (1, cb), (2, pb), (3, m as u32), (4, 1), (5, 1)]).unwrap();
+                &[(0, fmt), (1, cb), (2, pb), (3, m as u32), (4, 1), (5, 0), (6, 1)]).unwrap();
             zero_buf(&gpu, &bo4);
             gpu.run_items(&[vk::Item::Dispatch(&packed, bytemuck::bytes_of(&pc), (rows / 32) as u32)], 1).unwrap();
             let got = read_f32(&gpu, &bo4, m * rows);

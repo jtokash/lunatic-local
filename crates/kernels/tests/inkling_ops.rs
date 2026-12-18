@@ -127,7 +127,7 @@ fn iq_contiguous_verify_matches_two_decode_steps() {
             let bs = buf_f32(&gpu, &s[start * k / 32..end * k / 32]);
             let out = buf_f32(&gpu, &vec![0.0; rows * count]);
             let pipe = if canon == Canonical::Iq4Xs {
-                let spec: &[(u32, u32)] = if count == 2 { &[(0, 2), (1, 1)] } else { &[] };
+                let spec: &[(u32, u32)] = if count == 2 { &[(0, 2), (1, 0), (2, 1)] } else { &[] };
                 gpu.new_pipe(kernels::L4T_SPV, &[&bc, &bp, &bq, &bs, &out], 8, 256, spec)
             } else {
                 let (fmt, cb, pb) = if canon == Canonical::Iq3S { (19, 64, 46) } else { (18, 96, 2) };
@@ -209,6 +209,21 @@ fn gemv_q8_and_nvfp4_id_and_misc_match_cpu_ref() {
         gpu.run(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), 1).unwrap();
         let got = read_f32(&gpu, &bo, rows);
         assert_close("gemv_q8", &got, &want, 1e-5);
+
+        // Two-row verification reads distinct activation and scale strides.
+        let x1: Vec<_> = x.iter().rev().map(|v| v * 0.37).collect();
+        let (q1, s1) = pack_q8(&x1);
+        let q = [q8, q1].concat();
+        let bq = gpu.alloc((q.len() * 4) as u64).unwrap();
+        gpu.write_buf(&bq, bytemuck::cast_slice(&q)).unwrap();
+        let bs = buf_f32(&gpu, &[sa, s1].concat());
+        let bo = buf_f32(&gpu, &vec![0.0; 2 * rows]);
+        let pipe = pipe_q8_m(&gpu, 2, &bc, &bp, &bq, &bs, &bo).unwrap();
+        gpu.run(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8), 1).unwrap();
+        let got = read_f32(&gpu, &bo, 2 * rows);
+        let want1 = quant::gemv_ref(Canonical::Q8, &codes, &params, rows as u64, k as u64, &x1);
+        assert!(got.iter().all(|v| v.is_finite()));
+        assert_close("gemv_q8 M=2", &got, &[want, want1].concat(), 1e-5);
     }
 
     // 2. gemv_nvfp4_id: 4 experts, 2 active, k=1152 (tests partial last warp iter: 18 blocks = 4*4 + 2!)
