@@ -26,14 +26,12 @@ use crate::safetensors::Safetensors;
 use crate::asr_cache::Cache;
 use std::borrow::Cow;
 
-/// The ASR reductions and attention tiles use exactly 32 lanes. Do not
-/// silently fall back to a different wave size or incompatible GEMM tile.
+/// Use the same matrix and subgroup requirements as the hardware probe.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn check_asr_device(gpu: &Gpu) -> Result<()> {
     anyhow::ensure!(
-        gpu.has_ssc && gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32
-            && (gpu.coopmat.f16_m, gpu.coopmat.f16_n, gpu.coopmat.f16_k) == (16, 16, 16),
-        "Vulkan ASR requires Wave32 and 16x16x16 FP16 cooperative matrices with FP32 accumulation (RDNA 3/3.5)"
+        gpu.supports_asr(),
+        "Vulkan ASR requires SIMD32 plus Xe SIMD16 XMX or RDNA Wave32 WMMA with FP32 accumulation"
     );
     Ok(())
 }
@@ -847,13 +845,16 @@ impl CohereAsrGpu {
         })
     }
 
-    fn encoder_tile(&self, t_enc: usize) -> (u32, u32) {
+    fn encoder_tile(&self, gpu: &Gpu, t_enc: usize) -> (u32, u32) {
         // RDNA rereads the entire weight matrix for each frame tile. Avoid
         // doubling that traffic just to save padding on the final tile.
         let (bm, bn) = if cfg!(target_os = "macos") {
             (64, if (1..=32).contains(&(t_enc % 64)) { 32 } else { 64 })
         } else if t_enc <= 32 {
             (64, 32)
+        } else if gpu.coopmat.f16_m == 8 && (129..=192).contains(&t_enc) {
+            // Three Xe tiles instead of padding the second 128-frame tile to 256.
+            (64, 64)
         } else if self.cfg.enc_dim == 1280 && t_enc >= 96 {
             (128, 128)
         } else {
@@ -865,7 +866,7 @@ impl CohereAsrGpu {
     }
 
     fn build_encoder_cmd(&self, gpu: &Gpu, mel_frames: usize, t_enc: usize) -> Result<(RecordedCmd, Vec<Pipe>)> {
-        let (bm, bn) = self.encoder_tile(t_enc);
+        let (bm, bn) = self.encoder_tile(gpu, t_enc);
         let f16_acc = std::env::var("COHERE_F16_ACC").ok().as_deref() == Some("1");
         let d = &self.keep[self.i_dummy];
         let mut local_pipes: Vec<Pipe> = Vec::new();
@@ -1270,7 +1271,7 @@ impl CohereAsrGpu {
     #[allow(dead_code)]
     fn profile_encoder_breakdown(&self, gpu: &Gpu, mel_frames: usize, t_enc: usize) -> Result<()> {
         let fmt = self.enc_layers[0].ff1_gu.fmt;
-        let (bm, bn) = self.encoder_tile(t_enc);
+        let (bm, bn) = self.encoder_tile(gpu, t_enc);
         let d = &self.keep[self.i_dummy];
         let t32 = t_enc as u32;
         let d_enc = self.cfg.enc_dim as u32;

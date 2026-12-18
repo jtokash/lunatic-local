@@ -62,7 +62,14 @@ pub fn pipe_cohere_op_spec(
 ) -> Result<Pipe> {
     #[cfg(not(target_os = "macos"))]
     if op == COHERE_OP_ENC_ATTN {
-        anyhow::ensure!(wg == 64 && matches!(spec1, 64 | 96 | 160), "WMMA attention requires two Wave32 subgroups and head dimension 64, 96 or 160");
+        anyhow::ensure!(wg == 64 && matches!(spec1, 64 | 96 | 160), "ASR attention requires head dimension 64, 96 or 160");
+        if gpu.coopmat.f16_m == 8 {
+            return gpu.new_pipe_sg(
+                include_bytes!(concat!(env!("OUT_DIR"), "/asr_attn_xmx.spv")),
+                &[b0, b1, b2, b3], std::mem::size_of::<PcCohereAsr>() as u32,
+                32, &[(0, op), (1, spec1), (2, 32)], 16,
+            );
+        }
     }
     gpu.new_pipe_sg(
         COHERE_ASR_OPS_SPV,

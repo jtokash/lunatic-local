@@ -57,6 +57,7 @@ pub struct DetectedGpu {
     pub detail: String,
     /// Compute capability (major, minor) if NVIDIA CUDA.
     pub cuda_cc: Option<(i32, i32)>,
+    pub supports_asr: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -195,8 +196,12 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
         return Vec::new();
     }
 
+    let supports_asr = host.primary_gpus().first().is_some_and(|gpu| gpu.supports_asr);
     let mut out = Vec::new();
     for model in MODELS {
+        if model.kind == ModelKind::Asr && !supports_asr {
+            continue;
+        }
         if let Some(k) = opts.kind {
             if model.kind != k {
                 continue;
@@ -375,6 +380,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                 "vram_free_gib": g.vram_free_gib.map(|v| (v * 100.0).round() / 100.0),
                 "effective_budget_gib": (g.effective_budget_gib * 100.0).round() / 100.0,
                 "detail": g.detail,
+                "supports_asr": g.supports_asr,
             })).collect::<Vec<_>>(),
             "matched_target": target_obj,
             "tp_degrees": host.supported_tp_degrees(),
@@ -578,6 +584,7 @@ fn detect_macos() -> HostInfo {
                     effective_budget_gib: rec_ws_gib,
                     detail,
                     cuda_cc: None,
+                    supports_asr: true,
                 });
                 matched_target_id = Some("apple-silicon");
                 if let Some(avail) = ram_available_gib {
@@ -844,6 +851,7 @@ fn detect_linux() -> HostInfo {
                         effective_budget_gib,
                         detail,
                         cuda_cc: cc,
+                        supports_asr: true,
                     });
                 }
             }
@@ -929,6 +937,7 @@ fn detect_linux() -> HostInfo {
                     effective_budget_gib,
                     detail,
                     cuda_cc: None,
+                    supports_asr: d.supports_asr,
                 });
             }
         }
@@ -1041,6 +1050,7 @@ mod tests {
                 effective_budget_gib: ws_gib,
                 detail: "Apple9 family, Metal 3, UMA".into(),
                 cuda_cc: None,
+                supports_asr: true,
             }],
             matched_target_id: Some("apple-silicon"),
             notes: Vec::new(),
@@ -1060,6 +1070,7 @@ mod tests {
                 effective_budget_gib: vram_gib,
                 detail: format!("sm_{}{}", cc.0, cc.1),
                 cuda_cc: Some(cc),
+                supports_asr: true,
             })
             .collect();
         HostInfo {
@@ -1072,6 +1083,20 @@ mod tests {
             gpus,
             matched_target_id: Some(target),
             notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn vulkan_asr_needs_more_than_a_memory_fit() {
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        for supported in [false, true] {
+            host.gpus[0].supports_asr = supported;
+            let rows = evaluate_fit(&host, &ProbeOptions::default());
+            assert_eq!(rows.iter().any(|e| e.model.kind == ModelKind::Asr), supported);
+            assert!(rows.iter().any(|e| e.model.kind == ModelKind::Llm));
         }
     }
 
@@ -1146,6 +1171,7 @@ mod tests {
                 effective_budget_gib: 115.2,
                 detail: "sm_121, 48 SMs, UMA".into(),
                 cuda_cc: Some((12, 1)),
+                supports_asr: true,
             }],
             matched_target_id: Some("nvidia-dgx-spark"),
             notes: Vec::new(),

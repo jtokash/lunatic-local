@@ -1,4 +1,4 @@
-//! Wave32 ASR regression tests without checkpoints. Nemotron specializes IDs
+//! Wave32 and XMX ASR regression tests without checkpoints. Nemotron specializes IDs
 //! 0 and 2 (not 1), exercising the Vulkan specialization-data offsets too.
 #![cfg(not(target_os = "macos"))]
 
@@ -7,13 +7,14 @@ use half::f16;
 use kernels::nemotron_asr::*;
 use vk::{Gpu, Item};
 
-fn wave32_gpu() -> Result<Option<Gpu>> {
+fn asr_gpu() -> Result<Option<Gpu>> {
     let gpu = match Gpu::new() {
         Ok(gpu) => gpu,
         Err(e) if std::env::var_os("LUNATIC_REQUIRE_GPU").is_some() => return Err(e),
         Err(_) => return Ok(None),
     };
-    if !gpu.has_ssc || gpu.subgroup.1 > 32 || gpu.subgroup.2 < 32 || gpu.coopmat.f16_m != 16 {
+    if !gpu.supports_asr() {
+        anyhow::ensure!(std::env::var_os("LUNATIC_REQUIRE_GPU").is_none(), "ASR unsupported on this device");
         return Ok(None);
     }
     Ok(Some(gpu))
@@ -22,7 +23,7 @@ fn wave32_gpu() -> Result<Option<Gpu>> {
 #[test]
 fn asr_tiled_q41_matches_row_major() -> Result<()> {
     use kernels::qwen4::{pipe_q4_mm_acc, PcQ4Mm, Q4_MM_Q4_1, Q4_MM_Q4_1_TILE};
-    let Some(gpu) = wave32_gpu()? else { return Ok(()) };
+    let Some(gpu) = asr_gpu()? else { return Ok(()) };
     // Include both a partial row tile and a partial time tile.
     let (m, n, k) = (96usize, 35usize, 128usize);
     let x = gpu.alloc((n*k*2) as u64)?;
@@ -59,12 +60,12 @@ fn asr_tiled_q41_matches_row_major() -> Result<()> {
 }
 
 #[test]
-fn wave32_bidirectional_attention_matches_cpu() -> Result<()> {
+fn asr_bidirectional_attention_matches_cpu() -> Result<()> {
     use kernels::cohere_asr::{cohere_push, pipe_cohere_op_spec, COHERE_OP_ENC_ATTN};
-    let Some(gpu) = wave32_gpu()? else { return Ok(()) };
+    let Some(gpu) = asr_gpu()? else { return Ok(()) };
     // Tiny clips, exact tiles, and both types of overlapping tail tile.
     for d in [64usize, 96, 160] {
-        for n in [1usize, 15, 16, 17, 32, 33, 63] {
+        for n in [1usize, 7, 8, 9, 15, 16, 17, 32, 33, 63, 129] {
             let len = 2*n*d;
             let make = |seed: usize| -> Result<_> {
                 let bits: Vec<u16> = (0..len).map(|i| {
@@ -113,7 +114,7 @@ fn wave32_bidirectional_attention_matches_cpu() -> Result<()> {
 #[test]
 fn whisper_cross_attention_matches_cpu() -> Result<()> {
     use kernels::whisper::{pipe_whisp_op, whisp_push, WHISP_OP_DEC_CROSS_ATTN_D64};
-    let Some(gpu) = wave32_gpu()? else { return Ok(()) };
+    let Some(gpu) = asr_gpu()? else { return Ok(()) };
     let upload = |data: &[u8]| -> Result<_> {
         let b = gpu.alloc(data.len() as u64)?;
         gpu.write_buf(&b, data)?;
@@ -154,7 +155,7 @@ fn whisper_cross_attention_matches_cpu() -> Result<()> {
 
 #[test]
 fn nemotron_chunk_attention_and_joint_argmax() -> Result<()> {
-    let Some(gpu) = wave32_gpu()? else { return Ok(()) };
+    let Some(gpu) = asr_gpu()? else { return Ok(()) };
     let upload = |bytes: &[u8]| -> Result<vk::Buf> {
         let buf = gpu.alloc(bytes.len() as u64)?;
         gpu.write_buf(&buf, bytes)?;

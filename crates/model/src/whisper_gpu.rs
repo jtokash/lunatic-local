@@ -1,6 +1,6 @@
-//! Native RDNA Wave32 Vulkan and Apple Silicon Metal inference engine for OpenAI Whisper (`whisper`: Large v3 & Large v3 Turbo).
+//! Native Intel XMX / RDNA Wave32 Vulkan and Apple Silicon Metal inference engine for OpenAI Whisper (`whisper`: Large v3 & Large v3 Turbo).
 //!
-//! - Reuses `qwen4_mm` (WMMA on RDNA, simdgroup_matrix or NAX on Metal) for all
+//! - Reuses `qwen4_mm` (XMX on Xe, WMMA on RDNA, simdgroup_matrix or NAX on Metal) for all
 //!   conv1/conv2 im2col projections, 32L encoder layers, and cross-attention K/V precomputation.
 //! - Uses `WHISP_OP_ENC_ATTN_D64` (15.3 KiB SLM `simdgroup_matrix` FlashAttention-2 for `head_dim=64`).
 //! - Runs batched `K=4` greedy autoregressive decode + single-submission 4-token prompt prefill.

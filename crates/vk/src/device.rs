@@ -243,12 +243,7 @@ impl Gpu {
                                 "{}x{}x{} {}x{}+{}->{}",
                                 p.m_size, p.n_size, p.k_size, ctn(p.a_type), ctn(p.b_type), ctn(p.c_type), ctn(p.result_type)
                             ));
-                            if p.a_type == vk::ComponentTypeKHR::FLOAT16
-                                && p.b_type == vk::ComponentTypeKHR::FLOAT16
-                                && p.c_type == vk::ComponentTypeKHR::FLOAT32
-                                && p.result_type == vk::ComponentTypeKHR::FLOAT32
-                                && coopmat.f16_m == 0
-                            {
+                            if is_f16_matrix(p) && coopmat.f16_m == 0 {
                                 coopmat.supported = true;
                                 coopmat.f16_m = p.m_size;
                                 coopmat.f16_n = p.n_size;
@@ -347,6 +342,12 @@ impl Gpu {
                 pipe_cache: Mutex::new(HashMap::new()),
             })
         }
+    }
+
+    pub fn supports_asr(&self) -> bool {
+        let caps = &self.coopmat;
+        asr_supported(self.props.vendor_id, self.has_ssc, self.subgroup.1, self.subgroup.2,
+            (caps.f16_m, caps.f16_n, caps.f16_k))
     }
 
     pub fn info(&self) -> String {
@@ -502,6 +503,32 @@ pub enum VkDeviceKind {
     Other,
 }
 
+fn is_f16_matrix(p: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
+    p.scope == vk::ScopeKHR::SUBGROUP
+        && p.a_type == vk::ComponentTypeKHR::FLOAT16 && p.b_type == vk::ComponentTypeKHR::FLOAT16
+        && p.c_type == vk::ComponentTypeKHR::FLOAT32 && p.result_type == vk::ComponentTypeKHR::FLOAT32
+}
+
+// Reductions need SIMD32. Xe matrix operations additionally need SIMD16.
+fn asr_supported(vendor: u32, ssc: bool, min: u32, max: u32, tile: (u32, u32, u32)) -> bool {
+    ssc && max >= 32 && match tile {
+        (8, 16, 16) => vendor == 0x8086 && min <= 16,
+        (16, 16, 16) => min <= 32,
+        _ => false,
+    }
+}
+
+#[test]
+fn asr_requires_matching_subgroups_and_matrix_shape() {
+    assert!(!asr_supported(0x10de, true, 16, 32, (8, 16, 16)));
+    assert!(asr_supported(0x8086, true, 16, 32, (8, 16, 16)));
+    assert!(asr_supported(0x1002, true, 32, 64, (16, 16, 16)));
+    assert!(!asr_supported(0x8086, true, 32, 32, (8, 16, 16)));
+    assert!(!asr_supported(0x8086, true, 8, 16, (8, 16, 16)));
+    assert!(!asr_supported(0x8086, false, 16, 32, (8, 16, 16)));
+    assert!(!asr_supported(0x8086, true, 16, 32, (8, 8, 16)));
+}
+
 #[derive(Debug, Clone)]
 pub struct VkDeviceProbe {
     pub name: String,
@@ -514,6 +541,7 @@ pub struct VkDeviceProbe {
     pub total_heap_bytes: u64,
     pub max_mem_alloc_bytes: u64,
     pub has_coopmat_ext: bool,
+    pub supports_asr: bool,
 }
 
 /// Lightweight Vulkan physical-device enumeration without creating a logical device,
@@ -542,6 +570,22 @@ pub fn enumerate_devices() -> Result<Vec<VkDeviceProbe>> {
             let has_coopmat_ext = exts.iter().any(|e| {
                 CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::cooperative_matrix::NAME
             });
+            let supports_asr = if has_coopmat_ext && props.api_version >= vk::API_VERSION_1_3 {
+                let mut ssc = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+                instance.get_physical_device_properties2(physical, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut ssc));
+                let mut features = vk::PhysicalDeviceVulkan13Features::default();
+                let mut cm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+                instance.get_physical_device_features2(physical, &mut vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut features).push_next(&mut cm));
+                let has_ssc = features.subgroup_size_control == vk::TRUE
+                    && ssc.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
+                let matrices = ash::khr::cooperative_matrix::Instance::new(&entry, &instance);
+                cm.cooperative_matrix == vk::TRUE && matrices.get_physical_device_cooperative_matrix_properties(physical)
+                    .unwrap_or_default().iter().find(|p| is_f16_matrix(p)).is_some_and(|p| {
+                        asr_supported(props.vendor_id, has_ssc, ssc.min_subgroup_size, ssc.max_subgroup_size,
+                            (p.m_size, p.n_size, p.k_size))
+                    })
+            } else { false };
             let heap_count = (mem_props.memory_heap_count as usize).min(mem_props.memory_heaps.len());
             let mut device_local_bytes = 0u64;
             let mut host_visible_bytes = 0u64;
@@ -576,6 +620,7 @@ pub fn enumerate_devices() -> Result<Vec<VkDeviceProbe>> {
                 total_heap_bytes,
                 max_mem_alloc_bytes: m3.max_memory_allocation_size,
                 has_coopmat_ext,
+                supports_asr,
             });
         }
         instance.destroy_instance(None);
