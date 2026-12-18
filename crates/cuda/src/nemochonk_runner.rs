@@ -1078,10 +1078,12 @@ impl NemoChonkCuda {
             }
         }
 
-        let use_tc16_mqa =
-            self.cfg.n_heads == 16 && self.cfg.head_dim == 256 && !env_flag("LUNATIC_SCALAR_MQA");
+        let use_tc16_mqa = (m > MAX_SPEC_W || seq_cap > 2048)
+            && self.cfg.n_heads == 16
+            && self.cfg.head_dim == 256
+            && !env_flag("LUNATIC_SCALAR_MQA");
         let num_splits = if m <= MAX_SPEC_W && seq_cap > 256 && !env_flag("LUNATIC_NO_MQA_SPLITK") {
-            if use_tc16_mqa { 32usize } else { 8usize }
+            if use_tc16_mqa { 16usize } else { 8usize }
         } else {
             1usize
         };

@@ -2003,6 +2003,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_sparse_mqa_merge(NcDsaM
     int n_splits = a.num_splits;
     if (h >= a.n_heads || m >= a.num_tokens || n_splits <= 1) return;
 
+    lf_pdl_wait();
     const int HD = 256;
     int tid = (int)threadIdx.x;
     int od0 = 2 * tid;
@@ -2031,6 +2032,7 @@ extern "C" __global__ void __launch_bounds__(128) nc_dsa_sparse_mqa_merge(NcDsaM
     bf16_t* dst = a.attn_out + ((int64_t)m * a.n_heads + h) * HD;
     dst[od0] = lf_f32_to_bf16(tot0 * inv_l);
     dst[od1] = lf_f32_to_bf16(tot1 * inv_l);
+    lf_pdl_launch();
 }
 
 __device__ __forceinline__ void nc_mma_bf16_m16n8k16(
@@ -2115,8 +2117,6 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
     __shared__ __align__(16) float sm_out[16][256];
     __shared__ __align__(16) float sm_s[16][32];
     __shared__ __align__(16) bf16_t sm_p[16][36];
-    __shared__ float sm_m[16];
-    __shared__ float sm_l[16];
     __shared__ int32_t sm_kidx[32];
 
     const bf16_t* q_src = a.qkv + (int64_t)m * a.qkv_stride;
@@ -2126,11 +2126,12 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
         sm_q[qh][qd] = lf_f32_to_bf16(lf_bf16_to_f32(q_src[idx]) * 0.0625f);
         sm_out[qh][qd] = 0.0f;
     }
-    if (tid < 16) {
-        sm_m[tid] = -INFINITY;
-        sm_l[tid] = 0.0f;
-    }
     __syncthreads();
+
+    int sh_h = tid >> 3;      // 0..15 (`8` threads per head across all 128 threads)
+    int sh_sub = tid & 7;     // 0..7 (`4` keys & `32` output dims per thread)
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
 
     const int32_t* tk = a.topk_indices + (int64_t)m * a.topk;
     int chunk = (a.topk + n_splits - 1) / n_splits;
@@ -2203,8 +2204,6 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
         sm_s[g + 8][c1] = ok1 ? sd[3] : -INFINITY;
         __syncthreads();
 
-        int sh_h = tid >> 3;
-        int sh_sub = tid & 7;
         float s0 = sm_s[sh_h][sh_sub * 4 + 0];
         float s1 = sm_s[sh_h][sh_sub * 4 + 1];
         float s2 = sm_s[sh_h][sh_sub * 4 + 2];
@@ -2214,7 +2213,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
         tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
         tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
 
-        float old_m = sm_m[sh_h];
+        float old_m = m_max;
         float new_m = fmaxf(old_m, tmax);
         float alpha = (old_m == -INFINITY || new_m == -INFINITY) ? 0.0f : expf(old_m - new_m);
         float p0 = (s0 > -INFINITY) ? expf(s0 - new_m) : 0.0f;
@@ -2230,10 +2229,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
         psum += __shfl_xor_sync(0xffffffffu, psum, 4);
         psum += __shfl_xor_sync(0xffffffffu, psum, 2);
         psum += __shfl_xor_sync(0xffffffffu, psum, 1);
-        if (sh_sub == 0) {
-            sm_m[sh_h] = new_m;
-            sm_l[sh_h] = sm_l[sh_h] * alpha + psum;
-        }
+        m_max = new_m;
+        l_sum = l_sum * alpha + psum;
         for (int d = sh_sub * 32; d < sh_sub * 32 + 32; ++d) {
             sm_out[sh_h][d] *= alpha;
         }
@@ -2302,24 +2299,18 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_dsa_sparse_mqa_tc16(NcDs
     }
 
     if (n_splits == 1) {
-        for (int idx = tid; idx < 16 * HD; idx += 128) {
-            int qh = idx >> 8;
-            int qd = idx & 255;
-            float l = sm_l[qh];
-            float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
-            a.attn_out[((int64_t)m * 16 + qh) * HD + qd] = lf_f32_to_bf16(sm_out[qh][qd] * inv_l);
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        for (int d = sh_sub * 32; d < sh_sub * 32 + 32; ++d) {
+            a.attn_out[((int64_t)m * 16 + sh_h) * HD + d] = lf_f32_to_bf16(sm_out[sh_h][d] * inv_l);
         }
     } else {
-        for (int idx = tid; idx < 16 * HD; idx += 128) {
-            int qh = idx >> 8;
-            int qd = idx & 255;
-            int64_t sp_idx = ((int64_t)m * 16 + qh) * n_splits + sp;
-            a.split_acc[sp_idx * HD + qd] = sm_out[qh][qd];
+        int64_t sp_idx = ((int64_t)m * 16 + sh_h) * n_splits + sp;
+        for (int d = sh_sub * 32; d < sh_sub * 32 + 32; ++d) {
+            a.split_acc[sp_idx * HD + d] = sm_out[sh_h][d];
         }
-        if (tid < 16) {
-            int64_t sp_idx = ((int64_t)m * 16 + tid) * n_splits + sp;
-            a.split_lse[sp_idx * 2 + 0] = sm_m[tid];
-            a.split_lse[sp_idx * 2 + 1] = sm_l[tid];
+        if (sh_sub == 0) {
+            a.split_lse[sp_idx * 2 + 0] = m_max;
+            a.split_lse[sp_idx * 2 + 1] = l_sum;
         }
     }
     lf_pdl_launch();
@@ -2420,7 +2411,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_moe_router_topk(NcMoeRouter
 }
 
 __device__ __forceinline__ uint4 nc_ld_evict_first_u4(const uint4* ptr) {
-    return __ldcs(ptr);
+    return __ldg(ptr);
 }
 
 // Direct low-latency `M <= 8` decode / MTP-verify MXFP4 (`E2M1` + `UE8M0`) kernel:
