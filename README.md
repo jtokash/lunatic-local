@@ -547,6 +547,8 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 
 `lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B and OpenAI Whisper Large v3 / Turbo on Linux. Intel Arc B390 uses ANV SIMD16 XMX (8×16×16) and SIMD32 reductions; Radeon 890M (`gfx1150`) uses RADV Wave32 WMMA (16×16×16). Both use FP16 inputs with FP32 accumulation. Strix Halo (`gfx1151`) uses the Radeon path but was not benchmarked. Check `lunatic-local probe --json` for `gpus[].supports_asr`. Use `serve <model_dir>` for persistent `POST /v1/audio/transcriptions` requests.
 
+Use `lunatic-local catalog --hardware intel-arc --type asr` for the static checkpoint and preset list. `lunatic-local probe --type asr --json` checks this machine, not the contents of `models/`. Catalog sizes are approximate weights; probe estimates include runtime overhead, not current free RAM. `--all` includes oversized presets, not unsupported hardware. Both report `supports_translate` separately for each checkpoint. See the [Arc B390 recipe](recipes/asr-arc-b390.md) for all five checkpoint IDs, HTTP examples and streaming results.
+
 **Arc B390, Q4_1:** [11 s English sample](https://github.com/ggml-org/whisper.cpp/blob/master/samples/jfk.wav), one server at a time. Load times are engine logs for initial packing vs `.asrc` reuse, not cold disk timings. HTTP is median loopback latency of five sequential multipart requests after one warmup (`file=jfk.wav`, `language=en`). All five matched the reference words ignoring case and punctuation. This is a short-clip check, not a corpus WER or streaming latency benchmark.
 
 | Checkpoint | GPU MiB | First / cached load (ms) | Warm HTTP (ms) | Audio seconds per second |
@@ -571,6 +573,7 @@ ASR_MODELS="$PWD/models" ASR_JFK=/path/to/jfk.wav cargo test --release --locked 
 
 ```bash
 cargo build --release --bin lunatic-local --bin perf_cohere_asr --bin perf_nemotron_asr --bin perf_whisper
+./target/release/lunatic-local probe --type asr
 # Download a checkpoint with the Hugging Face CLI. Keep each model in its own directory.
 hf download CohereLabs/cohere-transcribe-2.0-nano config.json tokenizer.json model.safetensors \
   --local-dir models/cohere-transcribe-2.0-nano

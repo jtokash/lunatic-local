@@ -132,6 +132,8 @@ EXAMPLES:
   # Browse all supported hardware targets, models, and quantizations
   lunatic-local catalog
   lunatic-local catalog --hardware apple-silicon --type llm
+  lunatic-local catalog --hardware intel-arc --type asr
+  lunatic-local probe --type asr --json
 
   # Check memory footprint for 8K context before serving
   lunatic-local info Qwen3.5-4B-IQ4_XS.gguf --ctx 8192
@@ -166,7 +168,7 @@ OPTIONS:
                                    nvidia-ampere, amd-rdna-apu, amd-rdna-dgpu, intel-arc)
   --type <llm|asr>                Filter by model type
   --model <NAME>                  Filter by model ID or name substring
-  --all-quants                    Include full 23-format .qsc support summary per hardware target
+  --all-quants                    Include the 23-format .qsc summary for LLMs only
   --json                          Emit machine-readable JSON
 "
         ),
@@ -179,7 +181,8 @@ USAGE:
 DESCRIPTION:
   Detects the current machine's OS, CPU, system RAM, GPUs (Apple Silicon Metal, NVIDIA CUDA
   multi-GPU / DGX Spark UMA, AMD RDNA Vulkan RADV, Intel Arc Vulkan ANV), and effective GPU
-  memory budget, then lists every LLM and ASR model + quantization that can run on this hardware.
+  memory budget, then estimates which catalog presets fit. This is not an installed-model scan.
+  Vulkan ASR also requires compatible subgroup sizes and FP16 cooperative matrix tiles.
 
 OPTIONS:
   --ctx <TOKENS>                  Context length for LLM fit estimate [default: 8192]
@@ -199,6 +202,9 @@ DESCRIPTION:
   Loads a GGUF checkpoint (automatically building or reusing a lossless page-aligned `<model>.qsc`
   sidecar) or a HuggingFace safetensors directory (CUDA) and starts an HTTP/1.1 server exposing
   OpenAI, Anthropic, and SystemOne decision endpoints.
+  For a speech checkpoint directory, serves /v1/audio/transcriptions instead. Whisper Large v3
+  (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
+  ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>.
 
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
@@ -272,6 +278,7 @@ OPTIONS:
 
 USAGE:
   lunatic-local transcribe <model_dir> <audio.wav> [OPTIONS]
+  lunatic-local transcribe <model_dir> --stdin-jsonl [OPTIONS]
 
 MODELS:
   Cohere Transcribe 2.0 Nano / Full or NVIDIA Nemotron 3.5 ASR Streaming 0.6B
@@ -282,6 +289,7 @@ OPTIONS:
   --device <N>        Select a CUDA device
   --lang <code>       Language hint, e.g. en or de
   --quant <format>    q4_1 (default), q4_0, q5_0, q8_0, f16, bf16
+                      Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
   --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
 "

@@ -54,7 +54,7 @@ cargo build --release --bin lunatic-local --bin perf_whisper
 LUNATIC_MTL_DIRECT_WAIT=1 LUNATIC_ICB=1 target/release/lunatic-local transcribe \
   models/whisper-large-v3-turbo path/to/audio.wav --lang en --quant q8_0
 
-# Warm benchmark (also supports --task translate and <enc>:<dec> quant pairs)
+# Warm benchmark. Both accept <enc>:<dec> quant pairs; --task translate requires Large v3, not Turbo.
 LUNATIC_MTL_DIRECT_WAIT=1 LUNATIC_ICB=1 target/release/perf_whisper \
   --model models/whisper-large-v3-turbo --wav path/to/audio.wav --lang en --quant q8_0 --runs 3
 ```

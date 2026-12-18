@@ -513,7 +513,7 @@ fn is_f16_matrix(p: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
 fn asr_supported(vendor: u32, ssc: bool, min: u32, max: u32, tile: (u32, u32, u32)) -> bool {
     ssc && max >= 32 && match tile {
         (8, 16, 16) => vendor == 0x8086 && min <= 16,
-        (16, 16, 16) => min <= 32,
+        (16, 16, 16) => vendor == 0x1002 && min <= 32,
         _ => false,
     }
 }
@@ -523,6 +523,7 @@ fn asr_requires_matching_subgroups_and_matrix_shape() {
     assert!(!asr_supported(0x10de, true, 16, 32, (8, 16, 16)));
     assert!(asr_supported(0x8086, true, 16, 32, (8, 16, 16)));
     assert!(asr_supported(0x1002, true, 32, 64, (16, 16, 16)));
+    assert!(!asr_supported(0x10de, true, 32, 32, (16, 16, 16)));
     assert!(!asr_supported(0x8086, true, 32, 32, (8, 16, 16)));
     assert!(!asr_supported(0x8086, true, 8, 16, (8, 16, 16)));
     assert!(!asr_supported(0x8086, false, 16, 32, (8, 16, 16)));

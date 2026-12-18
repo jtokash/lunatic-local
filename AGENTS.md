@@ -11,6 +11,7 @@ A `lunatic-local` release archive contains:
 | File | Purpose |
 |---|---|
 | `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
+| `lunatic-local transcribe` / `serve <asr_dir>` | Speech CLI, JSONL worker or persistent HTTP server using a local Hugging Face checkpoint directory. |
 | `perf_graph` *(macOS)* | Direct Metal 4 benchmark & speculative decoding runner (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree). |
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
 | `AGENTS.md` | This agent operational guide and exact HTTP/CLI schema reference. |
@@ -22,6 +23,22 @@ A `lunatic-local` release archive contains:
 - **Linux (`x86_64-unknown-linux-gnu`, `glibc >= 2.35`):** Dynamically `dlopen`s **NVIDIA CUDA** (`sm_120a` Blackwell & `sm_86` Ampere, `TP=1` or PCIe `TP=2`, zero `cuBLAS`/`NCCL`) or **Vulkan 1.3** (Intel Xe2/Xe3 XMX, AMD RDNA 3/3.5 WMMA).
 - **Model Families & Quantizations:** `qwen35` (Qwen 3.5 / 3.8 dense, auto-discovering sibling `*dflash*.gguf`), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp` (single-file or `-00001-of-0000N.gguf` multi-shard, auto-discovering sibling or `MTP/dflash-*.gguf` block-8 **DFlash 2** drafters and `mtp-*.gguf` heads, plus `BurstEdit` / OpenAI `"prediction"` and `T > 0` speculative rejection sampling), `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), and `flint` (RecursiveSI Flint v1.1) across all 23 canonical `.qsc` formats (`BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`).
 - **Multimodal Vision (`mmproj`):** Automatically discovers a sibling `mmproj*.gguf` in the same directory as `<model.gguf>` (or pass `--mmproj <path>` / `--no-mmproj`), enabling image inputs across `/v1/chat/completions`, `/v1/messages`, `/v1/systemone`, and `/v1/decisions`.
+
+### Speech recognition (ASR)
+
+For speech, use a **checkpoint directory** with `config.json`, tokenizer and safetensors, not a GGUF file. Keep Nemotron's `processor_config.json`. Do not run GGUF `info` on these directories.
+
+```bash
+./lunatic-local catalog --hardware intel-arc --type asr --json
+./lunatic-local probe --type asr --json
+./lunatic-local transcribe models/cohere-transcribe-2.0-nano audio.wav --lang en
+./lunatic-local serve models/whisper-large-v3 --host 127.0.0.1 --port 8080 --quant q4_1
+```
+
+- `catalog` is a static list of presets, not a scan of installed checkpoints. `probe` checks hardware and estimates memory including scratch. Use `models.asr[]` rows with `runnable: true`; `--all` includes oversized presets but cannot enable unsupported kernels. Check actual free memory separately. The CLI and server default to `q4_1`.
+- Metal, Intel XMX (SIMD16 plus SIMD32) and AMD WMMA (Wave32) run Cohere Transcribe 2.0 Nano / Full, Nemotron 3.5 ASR Streaming 0.6B and Whisper Large v3 Turbo / Large v3. CUDA serves Cohere and Nemotron. `--device` selects a CUDA ordinal; Vulkan uses physical device zero.
+- Poll `GET /health`, then check `GET /v1/models` for `data[0].surfaces`. Send multipart `file` and optional `language` to `POST /v1/audio/transcriptions`. Only full Whisper Large v3 supports `POST /v1/audio/translations` to English; do not infer support from the Whisper family name. Other checkpoints return HTTP 400 for translation.
+- Reuse checkpoint-local `.lunatic-*.asrc` packed weights. Cache files are per quantization, not audio or transcript storage. `LUNATIC_ASR_CACHE=0` bypasses reads and writes. GGUF `.qsc` instructions below apply to language models, not speech.
 
 ### The `.qsc` Sidecar Cache Invariant
 - On first load of `<model>.gguf`, `lunatic-local` writes a lossless sibling `<model>.qsc` cache (`16384`-byte page-aligned on macOS UMA, `4096`-byte aligned on Linux) separating quantized codes and scale parameters for zero-copy GPU import.
@@ -43,6 +60,7 @@ Before selecting or downloading a model on an unfamiliar machine, run `probe` to
 ./lunatic-local probe --json       # machine-readable JSON (best for agents/orchestrators)
 ./lunatic-local probe --ctx 16384  # test fit at a larger context window
 ./lunatic-local catalog            # browse all supported hardware targets, models & quantizations
+./lunatic-local probe --type asr    # speech only; --ctx and --slots are LLM settings
 ```
 
 ### Step 2: Check Exact GGUF Memory Budget Before Loading (`lunatic-local info`)

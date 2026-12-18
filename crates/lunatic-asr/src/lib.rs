@@ -53,7 +53,8 @@ pub struct DeviceInfo {
     pub memory_bytes: u64,
 }
 
-/// Enumerate available GPU devices across all enabled backends (Metal, CUDA, Vulkan).
+/// Enumerate ASR-capable devices across enabled backends. Vulkan loads physical device zero;
+/// only CUDA accepts a device ordinal in [`AsrEngine::load`].
 pub fn devices() -> Vec<DeviceInfo> {
     let mut out = Vec::new();
     #[allow(unused_mut)]
@@ -276,7 +277,7 @@ impl Task {
 pub struct TranscribeOptions {
     /// ISO-639-1 language code (e.g. `"en"`, `"zh"`), or `None` for auto-detect.
     pub language: Option<String>,
-    /// `"transcribe"` (default) or `"translate"` (Whisper translates to English).
+    /// `"transcribe"` (default) or `"translate"` (Whisper Large v3, not Turbo, to English).
     pub task: Task,
     /// Cohere Transcribe 2.0 mode: `"verbatim"` (default) or `"clean"`.
     pub mode: String,

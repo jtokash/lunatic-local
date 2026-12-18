@@ -235,10 +235,30 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Vulkan,
         memory_model: MemoryModel::Unified,
         tp_modes: &[1],
-        summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT",
+        summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32)",
         all_formats_note: ALL_23_QSC,
     },
 ];
+
+impl ModelSpec {
+    pub fn supports_translate(&self) -> bool {
+        self.id == "whisper-large-v3"
+    }
+}
+
+// Encoder-decoder profiles in GiB, before the per-model scratch allowance.
+const fn speech_presets(hw: &'static [&'static str], [q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 4] {
+    let base = QuantEntry {
+        name: "q4_1", weights_gib: q4, recommended: true, min_tp: 1,
+        hardware_ids: hw, notes: "CLI and HTTP default",
+    };
+    [
+        base,
+        QuantEntry { name: "hybrid", weights_gib: hybrid, recommended: false, notes: "Rust default: F16 encoder / Q8_0 decoder", ..base },
+        QuantEntry { name: "q8_0", weights_gib: q8, recommended: false, notes: "8-bit", ..base },
+        QuantEntry { name: "f16", weights_gib: f16, recommended: false, notes: "full FP16 weights", ..base },
+    ]
+}
 
 pub const MODELS: &[ModelSpec] = &[
     // ── LLMs ────────────────────────────────────────────────────────────────
@@ -652,56 +672,38 @@ pub const MODELS: &[ModelSpec] = &[
     },
     // ── ASR ─────────────────────────────────────────────────────────────────
     ModelSpec {
-        id: "cohere-transcribe-2.0",
-        name: "Cohere Transcribe 2.0",
+        id: "cohere-transcribe-2.0-nano",
+        name: "Cohere Transcribe 2.0 Nano",
         kind: ModelKind::Asr,
         arch: "cohere_asr",
-        params: "2B encoder-decoder",
+        params: "0.45B encoder-decoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.25,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "multilingual transcription, verbatim/clean modes",
+        quants: &speech_presets(ALL_HW, [0.25, 0.45, 0.85, 0.82]),
+    },
+    ModelSpec {
+        id: "cohere-transcribe-2.0",
+        name: "Cohere Transcribe 2.0 Full",
+        kind: ModelKind::Asr,
+        arch: "cohere_asr",
+        params: "2.15B encoder-decoder",
         kv_bytes_per_tok: 0.0,
         state_bytes_per_slot: 0.0,
         fixed_gib: 0.45,
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "verbatim/clean modes, multilingual",
-        quants: &[
-            QuantEntry {
-                name: "hybrid",
-                weights_gib: 1.5,
-                recommended: true,
-                min_tp: 1,
-                hardware_ids: ALL_HW,
-                notes: "default mixed encoder/decoder quant",
-            },
-            QuantEntry {
-                name: "q4_1",
-                weights_gib: 1.2,
-                recommended: false,
-                min_tp: 1,
-                hardware_ids: ALL_HW,
-                notes: "smallest footprint",
-            },
-            QuantEntry {
-                name: "q8_0",
-                weights_gib: 2.2,
-                recommended: false,
-                min_tp: 1,
-                hardware_ids: ALL_HW,
-                notes: "high accuracy 8-bit",
-            },
-            QuantEntry {
-                name: "f16",
-                weights_gib: 4.0,
-                recommended: false,
-                min_tp: 1,
-                hardware_ids: ALL_HW,
-                notes: "full FP16 weights",
-            },
-        ],
+        features: "multilingual transcription, verbatim/clean modes",
+        quants: &speech_presets(ALL_HW, [1.2, 2.2, 4.0, 3.9]),
     },
     ModelSpec {
         id: "nemotron-3.5-asr",
-        name: "Nemotron 3.5 ASR",
+        name: "Nemotron 3.5 ASR Streaming",
         kind: ModelKind::Asr,
         arch: "nemotron_asr",
         params: "0.6B Conformer-TDT",
@@ -748,6 +750,21 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "whisper-large-v3-turbo",
+        name: "Whisper Large v3 Turbo",
+        kind: ModelKind::Asr,
+        arch: "whisper",
+        params: "0.81B encoder-decoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.35,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "multilingual transcription only",
+        quants: &speech_presets(METAL_AND_VULKAN_HW, [0.5, 0.85, 1.55, 1.5]),
+    },
+    ModelSpec {
         id: "whisper-large-v3",
         name: "Whisper Large v3",
         kind: ModelKind::Asr,
@@ -759,41 +776,8 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "Metal & Vulkan ASR",
-        quants: &[
-            QuantEntry {
-                name: "hybrid",
-                weights_gib: 1.4,
-                recommended: true,
-                min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
-                notes: "default mixed quant",
-            },
-            QuantEntry {
-                name: "q4_1",
-                weights_gib: 1.1,
-                recommended: false,
-                min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
-                notes: "compact 4-bit",
-            },
-            QuantEntry {
-                name: "q8_0",
-                weights_gib: 1.9,
-                recommended: false,
-                min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
-                notes: "8-bit",
-            },
-            QuantEntry {
-                name: "f16",
-                weights_gib: 3.1,
-                recommended: false,
-                min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
-                notes: "full FP16 weights",
-            },
-        ],
+        features: "multilingual transcription and translation to English",
+        quants: &speech_presets(METAL_AND_VULKAN_HW, [1.2, 1.9, 3.1, 2.45]),
     },
 ];
 
@@ -897,6 +881,7 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
                                 "vision": m.supports_vision,
                                 "supports_tp": m.supports_tp,
                                 "features": m.features,
+                                "supports_translate": m.supports_translate(),
                                 "quantizations": qs.into_iter().map(|q| json!({
                                     "name": q.name,
                                     "weights_gib": q.weights_gib,
@@ -916,7 +901,7 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
                     "memory_model": hw.memory_model.as_str(),
                     "tp_modes": hw.tp_modes,
                     "summary": hw.summary,
-                    "all_formats_note": hw.all_formats_note,
+                    "all_formats_note": if filter.kind == Some(ModelKind::Asr) { "ASR presets use .asrc packed weights, not .qsc" } else { hw.all_formats_note },
                     "models": {
                         "llm": serialize_models(llm_list),
                         "asr": serialize_models(asr_list),
@@ -947,7 +932,7 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
             tp_str.join("|")
         ));
         out.push_str(&format!("   {}\n", hw.summary));
-        if filter.all_quants {
+        if filter.all_quants && filter.kind != Some(ModelKind::Asr) {
             out.push_str(&format!("   Formats: {}\n", hw.all_formats_note));
         }
 
@@ -962,21 +947,24 @@ pub fn render_catalog(filter: &CatalogFilter) -> Result<String> {
                     .iter()
                     .map(|q| {
                         let star = if q.recommended { "*" } else { "" };
-                        format!("{}{} (~{:.1}G)", q.name, star, q.weights_gib)
+                        format!("{}{} (~{:.1} GiB)", q.name, star, q.weights_gib)
                     })
                     .collect();
                 out.push_str(&format!(
-                    "     {:<24} {:<19} {}\n",
+                    "     {:<26} {:<19} {}\n",
                     m.name,
                     format!("[{}]", m.params),
                     q_str.join(", ")
                 ));
+                if m.supports_translate() {
+                    out.push_str("       Also supports translation to English.\n");
+                }
             }
         }
     }
 
-    out.push_str("\nLegend: * = recommended quantization for that hardware target.\n");
-    if !filter.all_quants {
+    out.push_str("\nLegend: * = recommended quantization. Sizes are weights only; probe includes runtime overhead.\n");
+    if !filter.all_quants && filter.kind != Some(ModelKind::Asr) {
         out.push_str("Tip: pass --all-quants to show full 23-format .qsc support, or --json for machine-readable output.\n");
     }
     Ok(out)
@@ -1017,7 +1005,26 @@ mod tests {
         assert_eq!(hw.len(), 1);
         assert_eq!(hw[0]["id"], "apple-silicon");
         assert!(hw[0]["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 3);
+        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn speech_catalog_matches_backends_and_defaults() {
+        for hw in HARDWARE_TARGETS {
+            let filter = CatalogFilter { hardware: Some(hw.id.into()), kind: Some(ModelKind::Asr), json: true, ..Default::default() };
+            let rendered: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
+            assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
+            let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
+            assert_eq!(rows.len(), if hw.backend == BackendKind::Cuda { 3 } else { 5 });
+            for row in rows {
+                let id = row["id"].as_str().unwrap();
+                assert!(hw.backend != BackendKind::Cuda || !id.starts_with("whisper"));
+                assert_eq!(row["supports_translate"], id == "whisper-large-v3");
+                let recommended: Vec<_> = row["quantizations"].as_array().unwrap().iter()
+                    .filter(|q| q["recommended"] == true).map(|q| q["name"].as_str().unwrap()).collect();
+                assert_eq!(recommended, ["q4_1"]);
+            }
+        }
     }
 
     #[test]

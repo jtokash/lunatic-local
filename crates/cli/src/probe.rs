@@ -350,6 +350,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                         "type": e.model.kind.as_str(),
                         "arch": e.model.arch,
                         "params": e.model.params,
+                        "supports_translate": e.model.supports_translate(),
                         "quant": e.quant.name,
                         "tp": e.tp,
                         "est_mem_per_gpu_gib": (e.est_mem_per_gpu_gib * 100.0).round() / 100.0,
@@ -486,6 +487,10 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         };
         out.push_str(&header);
 
+        if kind == ModelKind::Asr && !host.primary_gpus().first().is_some_and(|g| g.supports_asr) {
+            out.push_str("  ASR unavailable on the selected GPU. Vulkan requires SIMD32 and compatible XMX or WMMA tiles.\n");
+            continue;
+        }
         if rows.is_empty() {
             out.push_str("  (no fitting models at this memory budget; pass --all to view shortfalls)\n");
             continue;
@@ -510,13 +515,13 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             }
         } else {
             out.push_str(&format!(
-                "  {:<24} {:<12} {:>11}  {:<12} {}\n",
+                "  {:<26} {:<12} {:>11}  {:<12} {}\n",
                 "Model", "Quant", "Est Mem", "Status", "Notes"
             ));
             out.push_str(&format!("  {}\n", "-".repeat(82)));
             for r in rows {
                 out.push_str(&format!(
-                    "  {:<24} {:<12} {:>8.1} GiB  {:<12} {}\n",
+                    "  {:<26} {:<12} {:>8.1} GiB  {:<12} {}\n",
                     r.model.name,
                     r.quant.name,
                     r.est_mem_per_gpu_gib,
@@ -527,7 +532,10 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         }
     }
 
-    if !opts.show_all {
+    if entries.iter().any(|e| e.model.supports_translate() && e.status.runnable()) {
+        out.push_str("\nTranslation to English: Whisper Large v3 only (not Turbo).\n");
+    }
+    if !opts.show_all && opts.kind != Some(ModelKind::Asr) {
         out.push_str("\nTip: pass --all to include models that exceed memory, --ctx N to test larger context, or --json for JSON.\n");
     }
     Ok(out)
@@ -851,7 +859,7 @@ fn detect_linux() -> HostInfo {
                         effective_budget_gib,
                         detail,
                         cuda_cc: cc,
-                        supports_asr: true,
+                        supports_asr: matches!(cc, Some((12, 0 | 1) | (8, 6))),
                     });
                 }
             }
@@ -863,7 +871,7 @@ fn detect_linux() -> HostInfo {
     {
         if let Ok(vk_devs) = vk::enumerate_devices() {
             let ttm_limit_gib = read_amd_ttm_limit_gib();
-            for d in vk_devs {
+            for (index, d) in vk_devs.into_iter().enumerate() {
                 if d.device_type == vk::VkDeviceKind::Cpu {
                     continue;
                 }
@@ -911,7 +919,14 @@ fn detect_linux() -> HostInfo {
                     };
                     (dev_local_gib, dev_local_gib, driver)
                 };
-                let cm = if d.has_coopmat_ext { ", CoopMat" } else { "" };
+                // Gpu::new opens physical device zero, even if enumeration skipped a CPU ICD.
+                let supports_asr = index == 0 && d.supports_asr;
+                let cm = match (supports_asr, vendor) {
+                    (true, GpuVendor::Intel) => ", XMX ASR",
+                    (true, GpuVendor::Amd) => ", WMMA ASR",
+                    _ if d.has_coopmat_ext => ", CoopMat",
+                    _ => "",
+                };
                 let detail = format!(
                     "{mem_note}{cm}, Vulkan {}.{}.{}",
                     d.api_version.0, d.api_version.1, d.api_version.2
@@ -937,7 +952,7 @@ fn detect_linux() -> HostInfo {
                     effective_budget_gib,
                     detail,
                     cuda_cc: None,
-                    supports_asr: d.supports_asr,
+                    supports_asr,
                 });
             }
         }
@@ -1097,6 +1112,14 @@ mod tests {
             let rows = evaluate_fit(&host, &ProbeOptions::default());
             assert_eq!(rows.iter().any(|e| e.model.kind == ModelKind::Asr), supported);
             assert!(rows.iter().any(|e| e.model.kind == ModelKind::Llm));
+            let opts = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
+            let text = render_probe(&host, &opts).unwrap();
+            if !supported {
+                assert!(text.contains("ASR unavailable"));
+                assert!(!text.contains("memory budget; pass"));
+            } else {
+                assert!(text.contains("Whisper Large v3 Turbo") && text.contains("Cohere Transcribe 2.0 Nano"));
+            }
         }
     }
 
@@ -1144,11 +1167,16 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 12); // 3 ASR models x 4 quants
+        assert_eq!(asr_rows.len(), 20); // 5 checkpoints x 4 presets
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 3);
+        assert_eq!(asr_models.len(), 5);
+        for (id, minimum) in [("cohere-transcribe-2.0", 4.02), ("whisper-large-v3", 2.65)] {
+            let row = asr_rows.iter().find(|r| r["model_id"] == id && r["quant"] == "hybrid").unwrap();
+            assert!(row["est_mem_per_gpu_gib"].as_f64().unwrap() >= minimum);
+            assert_eq!(row["supports_translate"], id == "whisper-large-v3");
+        }
     }
 
     #[test]
