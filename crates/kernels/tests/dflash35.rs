@@ -135,5 +135,22 @@ fn wave32_dflash_matches_cpu() -> Result<()> {
     let mut got = [0u32; 2];
     gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut got))?;
     assert_eq!(got, [8197, 1]);
+    let ranks = gpu.new_pipe_sg(DFLASH35_SPV, &[&x, &vals, &x, &x, &out, &x], 28, 256, &[], 32)?;
+    gpu.run_items(&[Item::Dispatch2(&ranks, &push(2), 2, 1, false)], 1)?;
+    let mut ranked = [0u32; 8];
+    gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut ranked))?;
+    assert_eq!(ranked[4], 8999); // tied winner, next smallest ID
+    for (i, row) in logits.chunks_exact(9000).enumerate() {
+        let mut order: Vec<_> = (0..row.len()).collect();
+        order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+        let den: f64 = row.iter().map(|&x| f64::from(x).exp()).sum();
+        for rank in 0..2 {
+            let id = order[rank];
+            assert_eq!(ranked[i + rank * 4] as usize, id);
+            let expected = f64::from(row[id]).exp() / den;
+            let got = f32::from_bits(ranked[i + rank * 4 + 2]);
+            assert!((f64::from(got) - expected).abs() < 1e-6);
+        }
+    }
     Ok(())
 }

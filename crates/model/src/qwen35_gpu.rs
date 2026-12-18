@@ -699,6 +699,7 @@ pub struct Qwen35Gpu {
     pub has_mtp: bool,
     pub kv_q8: bool,
     pub last_prefix_hit: usize,
+    costs: [WaveCosts; 2],
     keep: Vec<Buf>,
     #[allow(dead_code)]
     pipes: Vec<Pipe>,
@@ -707,6 +708,8 @@ pub struct Qwen35Gpu {
     cmd_out_head: RecordedCmd,
     cmd_lm_full_m1: Option<RecordedCmd>,
     cmd_ver_m4: Option<RecordedCmd>,
+    cmd_ver_logits: Option<RecordedCmd>,
+    i_ver_logits: usize,
     i_ver_h4: usize,
     i_ver_am4: usize,
     i_ver_gdn_state: usize,
@@ -749,6 +752,105 @@ pub struct Qwen35Gpu {
     mrope_delta: Cell<i32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WaveMode { Plain, Mtp, Dflash }
+
+/// Learn decode cost per delivered token, not acceptance alone. Separate
+/// sampled and greedy histories: full-logit readback changes their economics.
+#[derive(Default)]
+struct WaveCosts {
+    us: [f64; 3],
+    requests: usize,
+}
+
+impl WaveCosts {
+    fn select(&self, mtp: bool, dflash: bool) -> WaveMode {
+        use WaveMode::*;
+        let choices = [Plain, Mtp, Dflash];
+        let available = |mode: &WaveMode| match mode { Plain => true, Mtp => mtp, Dflash => dflash };
+        let modes = choices.into_iter().filter(available);
+        // Probe each eligible path, then occasionally revisit alternatives.
+        if self.requests % 16 == 15 {
+            return modes.clone().nth((self.requests / 16) % modes.count()).unwrap();
+        }
+        modes.min_by(|a, b| self.us[*a as usize].total_cmp(&self.us[*b as usize])).unwrap()
+    }
+
+    fn observe(&mut self, mode: WaveMode, micros: f64, tokens: usize) {
+        if tokens < 8 { return; }
+        let cost = micros / tokens as f64;
+        let avg = &mut self.us[mode as usize];
+        *avg = if *avg == 0.0 { cost } else { 0.5 * (*avg + cost) };
+        self.requests += 1;
+    }
+}
+
+#[test]
+fn wave_policy_uses_cost_per_token_and_only_loaded_modes() {
+    use WaveMode::*;
+    let mut costs = WaveCosts::default();
+    costs.observe(Plain, 5.0, 1); // tiny completions are noisy
+    assert_eq!(costs.select(true, true), Plain);
+    costs.observe(Plain, 320.0, 8);
+    assert_eq!(costs.select(true, true), Mtp);
+    costs.observe(Mtp, 480.0, 16);
+    assert_eq!(costs.select(true, true), Dflash);
+    costs.observe(Dflash, 800.0, 32);
+    assert_eq!(costs.select(true, true), Dflash);
+    costs.observe(Dflash, 800.0, 8);
+    assert_eq!(costs.select(true, true), Mtp);
+    assert_eq!(costs.select(false, true), Plain);
+    for i in 0..64 {
+        costs.requests = i;
+        assert_ne!(costs.select(false, true), Mtp);
+        assert_ne!(costs.select(true, false), Dflash);
+    }
+}
+
+struct WaveSampler<'a> {
+    cfg: &'a SampleCfg,
+    rng: Rng,
+    logits: Vec<f32>,
+}
+
+impl WaveSampler<'_> {
+    fn draw(&mut self) -> u32 {
+        sample_logits(&self.logits, self.cfg, &mut self.rng)
+    }
+}
+
+// A mismatch or the final (bonus) row ends verification immediately.
+fn ends_burst(target: u32, proposal: Option<&u32>) -> bool {
+    proposal.copied() != Some(target)
+}
+
+#[test]
+fn wave_point_proposals_preserve_target_distribution() {
+    let cfg = SampleCfg { temp: 0.5, top_k: 3, top_p: 1.0, min_p: 0.05 };
+    // After temperature and truncation p=(4/7, 2/7, 1/7, 0).
+    for draft in [0, 2, 3] {
+        let mut sampler = WaveSampler {
+            cfg: &cfg, rng: Rng::new(43 + draft as u64),
+            logits: vec![2.0f32.ln(), 0.5 * 2.0f32.ln(), 0., -9.],
+        };
+        let mut counts = [0usize; 4];
+        let mut accepted = 0;
+        for _ in 0..70_000 {
+            let draw = sampler.draw();
+            let token = if ends_burst(draw, Some(&draft)) { draw } else {
+                accepted += 1;
+                draft
+            };
+            counts[token as usize] += 1;
+        }
+        assert_eq!(accepted, counts[draft as usize]);
+        assert_eq!(counts[3], 0);
+        for (count, expected) in counts.into_iter().zip([40_000, 20_000, 10_000]) {
+            assert!(count.abs_diff(expected) < 700, "draft={draft} {counts:?}");
+        }
+    }
+}
+
 struct WaveDraft {
     runner: crate::dflash_gpu::DFlashGpu,
     // Only prompt features are known to be present across requests. Never
@@ -780,7 +882,8 @@ impl Qwen35Gpu {
     }
 
     pub fn with_dflash(g: &Gguf, cfg: &Qwen35Config, sc: &Sidecar, gpu: &Gpu, ctx: u32, path: &std::path::Path) -> Result<Self> {
-        let mut model = Self::build(g, cfg, sc, gpu, ctx, 1, false, true)?;
+        let auto = std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1");
+        let mut model = Self::build(g, cfg, sc, gpu, ctx, 2, auto, true)?;
         model.load_dflash(gpu, g, sc, path)?;
         Ok(model)
     }
@@ -1399,6 +1502,7 @@ impl Qwen35Gpu {
         };
 
         // Optional Q6KP M=4 burst-verification command buffer (for lossless SuffixDrafter wide verify W<=16!)
+        let mut cmd_ver_logits = None;
         let cmd_ver_m4 = if let (true, Some(lo2_u32)) = (can_burst_ver, q6kp_lo2_u32) {
             let d = &keep[i_dummy];
             let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
@@ -1411,6 +1515,16 @@ impl Qwen35Gpu {
                 &keep[i_ver_xm4], &keep[i_ver_up4], &keep[i_ver_met4], &keep[i_ver_am4],
             );
             let pxm  = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, 4, c, p, q8, sa, xm, up, met, am)?);
+            if use_qsa_wave32(gpu) {
+                // FULL_LOGITS does not consume the screening upper bounds.
+                // Reuse their [4,vocab] allocation for sampled verification.
+                let full = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_FULL_LOGITS, 4, c, p, q8, sa, xm, d, met, up)?);
+                cmd_ver_logits = Some(record(&[
+                    Q35Step(p_on4, q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, 0, 0, 0, 0, eps, 0.0), 1, 4, false),
+                    Q35Step(pxm, pcb.clone(), 4, 1, true),
+                    Q35Step(full, pcb.clone(), (vocab as u32).div_ceil(4), 1, true),
+                ], &pipes)?);
+            }
             let pscr = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_SCREEN, 4, c, p, q8, sa, xm, up, met, am)?);
             let psed = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_SEED, 4, c, p, q8, sa, xm, up, met, am)?);
             let pres = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_RESCORE, 4, c, p, q8, sa, xm, up, met, am)?);
@@ -1542,6 +1656,7 @@ impl Qwen35Gpu {
             has_mtp,
             kv_q8,
             last_prefix_hit: 0,
+            costs: Default::default(),
             keep,
             pipes,
             cmd_m1,
@@ -1549,6 +1664,8 @@ impl Qwen35Gpu {
             cmd_out_head,
             cmd_lm_full_m1,
             cmd_ver_m4,
+            cmd_ver_logits,
+            i_ver_logits: i_ver_up4,
             i_ver_h4,
             i_ver_am4,
             i_ver_gdn_state,
@@ -1595,7 +1712,7 @@ impl Qwen35Gpu {
     }
 
     pub fn load_dflash(&mut self, gpu: &Gpu, g: &Gguf, sc: &Sidecar, path: &std::path::Path) -> Result<()> {
-        anyhow::ensure!(gpu.coopmat.f16_m == 16 && !self.cfg.is_moe() && !self.has_mtp
+        anyhow::ensure!(use_qsa_wave32(gpu) && !self.cfg.is_moe()
             && self.cmd_ver_m4.is_some() && self.dflash.is_none(),
             "Wave32 DFlash requires a dense Qwen3.x target with Q5_K or Q6_K burst verification");
         let draft = Gguf::open(path)?;
@@ -1614,11 +1731,61 @@ impl Qwen35Gpu {
         Ok(())
     }
 
+    /// Switch strategies only at request boundaries, where each engine can
+    /// validate its own recurrent checkpoint and KV coverage. No migration of
+    /// speculative state between verification algorithms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_adaptive(&mut self, gpu: &Gpu, g: &Gguf, ids: &[u32], max_new: usize,
+        n_draft: usize, sample: Option<(&SampleCfg, u64)>, sink: &mut dyn FnMut(u32) -> bool) -> Result<()> {
+        use std::time::{Duration, Instant};
+        let sampled = sample.is_some_and(|(cfg, _)| cfg.temp > 0.0);
+        let bucket = usize::from(sampled);
+        let mode = if max_new <= 8 { WaveMode::Plain } else {
+            self.costs[bucket].select(self.has_mtp && !sampled, self.has_dflash())
+        };
+        let mut last = None;
+        let mut elapsed = Duration::ZERO;
+        let mut emitted = 0usize;
+        let mut timed = |id| {
+            if let Some(start) = last { elapsed += Instant::now().duration_since(start); }
+            emitted += 1;
+            let more = sink(id);
+            last = Some(Instant::now());
+            more
+        };
+        if mode == WaveMode::Dflash {
+            self.generate_dflash(gpu, g, ids, max_new, n_draft, sample, &mut timed)?;
+        } else {
+            let hit = self.restore_prefix_or_reset(gpu, ids, mode == WaveMode::Mtp)?;
+            if mode == WaveMode::Mtp {
+                self.generate_stream_mtp(gpu, &ids[hit..], max_new, 1, &mut timed)?;
+            } else {
+                self.generate_stream(gpu, &ids[hit..], max_new, sample, &mut timed)?;
+            }
+        }
+        let tokens = emitted.saturating_sub(1);
+        let us = elapsed.as_secs_f64() * 1e6;
+        self.costs[bucket].observe(mode, us, tokens);
+        if std::env::var_os("LUNATIC_SPEC_PROFILE").is_some() {
+            eprintln!("spec auto mode={mode:?} tokens={tokens} decode_us={us:.0}");
+        }
+        Ok(())
+    }
+
     /// Greedy linear verification. Only reuse checkpoints covered by both the
     /// target KV and the injected draft KV, never rejected proposal rows.
     pub fn generate_stream_dflash(&mut self, gpu: &Gpu, g: &Gguf, ids: &[u32], max_new: usize,
         n_draft: usize, sink: &mut dyn FnMut(u32) -> bool) -> Result<usize> {
+        self.generate_dflash(gpu, g, ids, max_new, n_draft, None, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_dflash(&mut self, gpu: &Gpu, g: &Gguf, ids: &[u32], max_new: usize,
+        n_draft: usize, sample: Option<(&SampleCfg, u64)>, sink: &mut dyn FnMut(u32) -> bool) -> Result<usize> {
         if ids.is_empty() || max_new == 0 { return Ok(0); }
+        let mut sampler = sample.filter(|(cfg, _)| cfg.temp > 0.0).map(|(cfg, seed)| WaveSampler {
+            cfg, rng: Rng::new(seed), logits: vec![0.0; self.cfg.vocab_size as usize],
+        });
         anyhow::ensure!(ids.len() <= self.ctx as usize, "prompt exceeds DFlash context");
         let max_new = max_new.min(self.ctx as usize - ids.len());
         if max_new == 0 { return Ok(0); }
@@ -1645,7 +1812,12 @@ impl Qwen35Gpu {
         gpu.submit_recorded(&self.cmd_out_head)?;
         let mut first = [0u32];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut first))?;
-        let mut pending = first[0];
+        let mut pending = if let Some(s) = &mut sampler {
+            self.read_full_logits(gpu, &mut s.logits)?;
+            s.draw()
+        } else { first[0] };
+        let mut inject = 0;
+        let mut side: Option<Vec<u32>> = None;
         let mut emitted = 0;
         let mut rounds = 0;
         let mut committed = 0;
@@ -1656,17 +1828,37 @@ impl Qwen35Gpu {
             if !sink(pending) || emitted == max_new { return Ok(emitted); }
             let n = width.min(max_new - emitted + 1);
             if !drafting || n < 2 {
-                pending = self.step(gpu, pending, pos)?.0;
+                let greedy = self.step(gpu, pending, pos)?.0;
+                pending = if let Some(s) = &mut sampler {
+                    self.read_full_logits(gpu, &mut s.logits)?;
+                    s.draw()
+                } else { greedy };
                 pos += 1;
                 continue;
             }
             let df = &self.dflash.as_ref().unwrap().runner;
             let start = profile.then(std::time::Instant::now);
-            let (proposal, _) = df.propose(gpu, g, pending, pos, n)?;
-            let verify = profile.then(std::time::Instant::now);
+            // Lazy two-branch verification: only visit a fork selected by the
+            // target, after committing the common prefix. Siblings must never
+            // share a linear causal attention mask or recurrent state update.
             let mut burst = vec![pending];
-            burst.extend(proposal.top1);
-            let (accepted, bonus) = self.verify_and_commit_burst(gpu, &burst, pos, false)?;
+            let mut fork = None;
+            if let Some(tail) = side.take() {
+                df.inject(gpu, pos - inject as u32, inject)?;
+                burst.extend(tail.into_iter().take(n - 1));
+                if profile { eprintln!("spec weaver side_rows={}", burst.len()); }
+            } else {
+                let (proposal, _) = df.propose(gpu, g, pending, pos, n, inject)?;
+                if sampler.is_none() { fork = proposal.wave_fork(); }
+                burst.extend(proposal.top1);
+            }
+            let verify = profile.then(std::time::Instant::now);
+            let (accepted, bonus) = self.verify_and_commit_burst(gpu, &burst, pos, false, sampler.as_mut())?;
+            if let Some((index, alt)) = fork {
+                if accepted == index && bonus == alt {
+                    side = Some(burst[index + 2..].to_vec());
+                }
+            }
             if let (Some(start), Some(verify)) = (start, verify) {
                 eprintln!("spec dflash proposed={} accepted={accepted} draft_us={} verify_commit_us={}",
                     burst.len() - 1, (verify - start).as_micros(), verify.elapsed().as_micros());
@@ -1682,10 +1874,8 @@ impl Qwen35Gpu {
             // A wide verify amortizes a larger head sweep, but a poor first
             // round should not force another 16-row pass on prose.
             let minimum = if width > 8 { width.div_ceil(2) } else { width.min(6) };
-            drafting = (rounds < 2 && committed >= minimum.div_ceil(2)) || committed >= rounds * minimum;
-            if drafting && emitted + 1 < max_new {
-                self.dflash.as_ref().unwrap().runner.inject(gpu, pos, accepted + 1)?;
-            }
+            drafting = side.is_some() || (rounds < 2 && committed >= minimum.div_ceil(2)) || committed >= rounds * minimum;
+            inject = accepted + 1;
             pos += accepted as u32 + 1;
             pending = bonus;
         }
@@ -2018,7 +2208,8 @@ impl Qwen35Gpu {
 
     /// Verify in one batched prefill and at most ceil(W/4) LM head sweeps.
     /// Returns the number of accepted proposals and the next target token.
-    fn verify_and_commit_burst(&mut self, gpu: &Gpu, burst: &[u32], pos: u32, with_mtp: bool) -> Result<(usize, u32)> {
+    fn verify_and_commit_burst(&mut self, gpu: &Gpu, burst: &[u32], pos: u32, with_mtp: bool,
+        mut sampler: Option<&mut WaveSampler<'_>>) -> Result<(usize, u32)> {
         let e = self.cfg.n_embd as usize;
         let row_bytes = (e * 4) as u64;
         let w = burst.len();
@@ -2029,7 +2220,9 @@ impl Qwen35Gpu {
         // A rejection makes every later LM sweep redundant. The target token
         // on the first mismatch (or final row) is already the bonus.
         let mut am4 = [0u32; 4];
-        let cmd_v4 = self.cmd_ver_m4.as_ref().unwrap();
+        let greedy_cmd = self.cmd_ver_m4.as_ref().unwrap();
+        // Non-planar heads already leave full FP32 logits in i_ver_logits.
+        let cmd_v4 = if sampler.is_some() { self.cmd_ver_logits.as_ref().unwrap_or(greedy_cmd) } else { greedy_cmd };
         let mut c0 = 0usize;
         let (n_acc, bonus) = 'verify: loop {
             let cnt = (w - c0).min(4);
@@ -2041,9 +2234,20 @@ impl Qwen35Gpu {
                 )?;
             }
             let _ = gpu.submit_recorded(cmd_v4)?;
-            gpu.read_buf(&self.keep[self.i_ver_am4], bytemuck::cast_slice_mut(&mut am4))?;
-            for &target in &am4[..cnt] {
-                if c0 + 1 == w || target != burst[c0 + 1] {
+            if sampler.is_none() {
+                gpu.read_buf(&self.keep[self.i_ver_am4], bytemuck::cast_slice_mut(&mut am4))?;
+            }
+            for (row, &winner) in am4[..cnt].iter().enumerate() {
+                // A deterministic draft is a point mass. Drawing once from p
+                // and accepting iff the draw matches d gives P(accept)=p(d)
+                // and the exact conditional residual on rejection. Never draw
+                // for unreachable rows or sample from the draft shortlist.
+                let target = if let Some(s) = &mut sampler {
+                    let offset = (row * s.logits.len() * 4) as u64;
+                    gpu.read_buf_at(&self.keep[self.i_ver_logits], offset, bytemuck::cast_slice_mut(&mut s.logits))?;
+                    s.draw()
+                } else { winner };
+                if ends_burst(target, burst.get(c0 + 1)) {
                     break 'verify (c0, target);
                 }
                 c0 += 1;
@@ -2054,7 +2258,7 @@ impl Qwen35Gpu {
         if commit_n < w {
             // Only the accepted prefix may advance recurrent state.
             self.restore_ver_state(gpu, with_mtp)?;
-            if self.dflash.is_some() && w <= 16 {
+            if self.dflash.is_some() && !with_mtp && w <= 16 {
                 let start = std::env::var_os("LUNATIC_SPEC_PROFILE").map(|_| std::time::Instant::now());
                 self.prefill.as_ref().unwrap().replay_accepted(gpu, pos, self.live_slot, self.n_state_slots, commit_n)?;
                 if let Some(start) = start {
@@ -2135,7 +2339,7 @@ impl Qwen35Gpu {
                 let rem = (max_new - emitted).min((self.ctx - pos) as usize).min(16);
                 let (burst, confident) = if rem >= 5 { drafter.propose(next_tok, rem) } else { (Vec::new(), false) };
                 if confident && burst.len() >= 5 {
-                    let (n_acc, bonus) = self.verify_and_commit_burst(gpu, &burst, pos, false)?;
+                    let (n_acc, bonus) = self.verify_and_commit_burst(gpu, &burst, pos, false, None)?;
                     drafter.on_verified(n_acc, bonus);
                     let mut stopped = false;
                     for &t in &burst[1..=n_acc] {
@@ -2249,7 +2453,7 @@ impl Qwen35Gpu {
                 let rem = (max_new - emitted).min((self.ctx - pos) as usize).min(16);
                 let (burst, confident) = if rem >= 5 { dr.propose(next_tok, rem) } else { (Vec::new(), false) };
                 if confident && burst.len() >= 5 {
-                    let (n_acc, bonus) = self.verify_and_commit_burst(gpu, &burst, pos, true)?;
+                    let (n_acc, bonus) = self.verify_and_commit_burst(gpu, &burst, pos, true, None)?;
                     dr.on_verified(n_acc, bonus);
                     let mut stopped = false;
                     for &t in &burst[1..=n_acc] {

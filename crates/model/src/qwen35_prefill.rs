@@ -113,7 +113,20 @@ enum PfStep {
     },
 }
 
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, PartialEq)]
+struct GraphKey {
+    rows: usize,
+    with_mtp: bool,
+    replay: bool,
+    batch: usize,
+}
+
 pub(crate) struct Qwen35Prefill {
+    // Position, M-RoPE and live state slot come from the mutable frame, not
+    // push constants. Keep one common graph per workload, bounded per engine.
+    #[cfg(not(target_os = "macos"))]
+    graphs: std::cell::RefCell<[Option<(GraphKey, vk::RecordedChain)>; 3]>,
     cfg: Qwen35Config,
     ctx: u32,
     n_cap: usize,
@@ -627,6 +640,8 @@ impl Qwen35Prefill {
 
         let _ = nk;
         Ok(Self {
+            #[cfg(not(target_os = "macos"))]
+            graphs: Default::default(),
             cfg: cfg.clone(),
             ctx,
             n_cap,
@@ -648,6 +663,8 @@ impl Qwen35Prefill {
     }
 
     pub fn init_taps(&mut self, gpu: &Gpu, layers: &[usize]) -> Result<&Buf> {
+        #[cfg(not(target_os = "macos"))]
+        self.graphs.get_mut().fill_with(|| None);
         anyhow::ensure!(!layers.is_empty() && layers.len() <= self.layer_inputs.len()
             && layers.iter().all(|&l| l < self.layer_inputs.len()), "invalid DFlash target layers");
         let e = self.cfg.n_embd;
@@ -694,6 +711,21 @@ impl Qwen35Prefill {
     }
 
     fn execute(&self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool, replay: bool) -> Result<f64> {
+        // Bound long-context FA work per submission to avoid ring timeouts.
+        let work = (pos0 + n) * n;
+        let batch = if gpu.coopmat.f16_m != 16 { usize::MAX }
+            else if work > 32 << 20 { 32 }
+            else if self.cfg.n_embd >= 4096 || n > 512 || work > 8 << 20 { 128 }
+            else { usize::MAX };
+        #[cfg(not(target_os = "macos"))]
+        let graph = if use_qsa_wave32(gpu) {
+            let slot = if replay { 2 } else if n <= 16 { 1 } else { 0 };
+            let key = GraphKey { rows: n, with_mtp, replay, batch };
+            if let Some((cached, chain)) = &self.graphs.borrow()[slot] {
+                if *cached == key { return gpu.submit_chain(chain); }
+            }
+            Some((slot, key))
+        } else { None };
         let n32 = n as u32;
         let use_lg = n >= self.large_tile_threshold;
         let bn_moe = if n >= 512 { PF_MOE_BN_LARGE } else { PF_MOE_BN_SMALL };
@@ -809,20 +841,13 @@ impl Qwen35Prefill {
             }
             items.push(Item::Dispatch3(&self.pipes[pi], push, gx, gy, gz, bar));
         }
-        // A single 27B dispatch graph can exceed the AMD compute-ring
-        // watchdog. Bound work per submit without shrinking the GEMM tiles.
-        // run_items waits for completion before the next submit.
-        let attention_work = (pos0 + n) * n;
-        if gpu.coopmat.f16_m == 16 && (self.cfg.n_embd >= 4096 || n > 512 || attention_work > 8 << 20) {
-            // FA work grows with both the cached prefix and the new queries.
-            let group = if attention_work > 32 << 20 { 32 } else { 128 };
-            let mut secs = 0.0;
-            for batch in items.chunks(group) {
-                secs += gpu.run_items(batch, 1)?;
-            }
-            Ok(secs)
-        } else {
-            gpu.run_items(&items, 1)
+        #[cfg(not(target_os = "macos"))]
+        if let Some((slot, key)) = graph {
+            let chain = gpu.record_chain(&items, batch)?;
+            let secs = gpu.submit_chain(&chain)?;
+            self.graphs.borrow_mut()[slot] = Some((key, chain));
+            return Ok(secs);
         }
+        items.chunks(batch).try_fold(0.0, |secs, chunk| Ok(secs + gpu.run_items(chunk, 1)?))
     }
 }

@@ -594,7 +594,26 @@ For greedy text generation, prefer a GGUF with an embedded MTP block (`--n-draft
   --ctx 2048 --draft models/dflash35/qwen35-4b-dflash-Q4_0.gguf --n-draft 7
 ```
 
-This path supports 128-wide draft heads, context up to 65,536 and blocks up to 16. Partial hits replay the accepted recurrent updates from saved projections, not the entire transformer. Set `LUNATIC_SPEC_PROFILE=1` for per-round proposal counts and draft/verify timings on stderr (DFlash verification includes commit, with recurrent replay also reported separately; MTP verification excludes KV catch-up). It verifies linear proposals against the target, stops scoring after the first mismatch, and switches to serial decode on low acceptance. With `--draft` and no explicit `--n-draft`, targets with hidden width ≥4096 try up to 15 proposals per block; smaller targets try up to seven. The draft model's own block size still applies. Draft reuse requires a matching target checkpoint **and** matching injected draft KV for the entire prefix. It does not use Weaver or speculative sampling. DFlash can speed up predictable continuations but slow down prose. Batched and serial floating-point reductions differ, so near-tied greedy choices can change. For reproducible comparisons, set `QWEN35_TEST_MODEL` to an absolute GGUF path with a built `.qsc` and run `cargo test --release -p model --test qwen35_wmma prefill -- --ignored --nocapture`.
+This path supports 128-wide draft heads, context up to 65,536 and blocks up to 16. Partial hits replay the accepted recurrent updates from saved projections, not the entire transformer. Set `LUNATIC_SPEC_PROFILE=1` for per-round proposal counts and draft/verify timings on stderr (DFlash verification includes commit, with recurrent replay also reported separately; MTP verification excludes KV catch-up). It verifies linear proposals against the target, stops scoring after the first mismatch, and switches to serial decode on low acceptance. With `--draft` and no explicit `--n-draft`, targets with hidden width ≥4096 try up to 15 proposals per block; smaller targets try up to seven. The draft model's own block size still applies. Draft reuse requires a matching target checkpoint **and** matching injected draft KV for the entire prefix. The default is linear greedy verification. DFlash can speed up predictable continuations but slow down prose. Batched and serial floating-point reductions differ, so near-tied greedy choices can change. For reproducible comparisons, set `QWEN35_TEST_MODEL` to an absolute GGUF path with a built `.qsc` and run `cargo test --release -p model --test qwen35_wmma prefill -- --ignored --nocapture`.
+
+#### Experimental Wave32 controls
+
+Set these environment variables before loading the model. None is needed for the default path.
+
+- `LUNATIC_SPEC_SAMPLE=1` enables positive-temperature Qwen3.x DFlash verification with `--draft`. Each proposal is deterministic. Draw once from the **target** distribution at each reachable row, accept a match, and emit the draw on rejection. The draft shortlist never truncates the target distribution. Uses the ordinary sampler (including its 64-candidate cap), with the same RNG stream through serial fallback. Mixed-precision logits can still produce different text from serial generation.
+- `LUNATIC_WEAVER=1` enables a **lazy** greedy fork: rank a runner-up using draft probabilities and verify its remaining continuation only if the target selects it. This saves a new proposal on a hit, not a verifier pass. It is not Metal's parallel tree kernel.
+- `LUNATIC_SPEC_AUTO=1` compares plain, embedded MTP (greedy only) and explicitly loaded DFlash at request boundaries. With `--draft` this can additionally load embedded MTP, increasing memory use. It tries each available mode, then uses smoothed decode time per token, occasionally probing alternatives. It excludes prefill and sink time, ignores short completions and tracks sampled requests separately. Use `LUNATIC_SPEC_PROFILE=1` to see the actual mode. Changing modes can reduce prefix reuse.
+- `LUNATIC_QSA_INT8=1` selects INT8 QK WMMA for dense and gathered prefill on supported RDNA 3/3.5 devices with Q8 KV. Queries use 32-channel scales; packed keys feed INT32 dot products, while softmax and PV accumulation stay FP32. This does **not** shrink the Q8 cache or change decode attention. It is experimental: 8,184-token retrieval on the 890M took 11.53 s vs 11.05 s with the default floating-point QK (two-run means).
+
+Qwen3.x Wave32 reuses recorded graphs for prefill, verification and recurrent replay. Bounded groups of up to four submissions share a host wait; this is single-request execution, not continuous batching. DFlash appends accepted KV injection to the next draft submission.
+
+```bash
+LUNATIC_SPEC_SAMPLE=1 python scripts/rdna_bench.py models/Qwen3.5-4B/Q*.gguf \
+  --draft models/dflash35/*.gguf --ctx 4096 --depths 128 --tokens 32 \
+  --temperature 0.75 --seed 42 --task prose --runs 1
+```
+
+On a Radeon 890M (same 4B Q4_K_M, single warm HTTP runs, 32 completion tokens, temperature 0.75), counting went from 23.65 to 47.56 tok/s with sampled DFlash; TCP/UDP prose went from 23.69 to 22.64 tok/s and differed in wording. Remove `--draft` for the plain baseline.
 
 ### Wave32 decode and long context
 

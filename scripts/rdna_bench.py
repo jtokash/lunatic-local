@@ -46,7 +46,7 @@ def measure(args, proc, depth, run, reuse=False):
     text, code = prompt(args.task, depth, run)
     if reuse:
         text += ' Please answer now.'
-    data = dict(model='default', reasoning_effort='none', temperature=0,
+    data = dict(model='default', reasoning_effort='none', temperature=args.temperature, seed=args.seed,
                 max_tokens=args.tokens, stream=True, stream_options={'include_usage': True},
                 messages=[dict(role='user', content=text)])
     c = http.client.HTTPConnection('127.0.0.1', args.port, timeout=args.timeout)
@@ -79,7 +79,7 @@ def measure(args, proc, depth, run, reuse=False):
     rss = next(int(x.split()[1]) for x in status if x.startswith('VmHWM:'))
     return dict(model=args.model.name, checkpoint=str(args.model.resolve()), binary=args.binary,
                 mode=args.mode, draft=str(args.draft.resolve()) if args.draft else None,
-                n_draft=args.n_draft,
+                n_draft=args.n_draft, temperature=args.temperature, seed=args.seed,
                 task=args.task, reuse=reuse,
                 run=run, ctx=args.ctx, depth=depth, prompt=usage['prompt_tokens'], cached=cached,
                 completion=count, ttft_ms=round(1000 * (first-start), 2),
@@ -101,6 +101,8 @@ def main():
     p.add_argument('--depths', default='128,8192')
     p.add_argument('--ctx', type=int)
     p.add_argument('--tokens', type=int, default=64)
+    p.add_argument('--temperature', type=float, default=0)
+    p.add_argument('--seed', type=int, default=42)
     p.add_argument('--runs', type=int, default=3)
     p.add_argument('--reuse', action='store_true', help='also time a similar prompt with a shared prefix')
     p.add_argument('--timeout', type=int, default=1800)

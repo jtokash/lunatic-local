@@ -48,12 +48,21 @@ fn main() {
             .unwrap_or_else(|e| panic!("copy {shader}.spv -> {shader}_sc.spv: {e}"));
     }
     // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm & qwen4_moe_mm!
-    for shader in ["qwen4_mm", "qwen4_moe_mm", "qwen4_qsa_idx", "qwen4_qsa_fa_wmma"] {
-        let variant = if shader == "qwen4_qsa_fa_wmma" { "gather" } else { "wmma" };
+    for (shader, variant, flags) in [
+        ("qwen4_mm", "wmma", &["-DRDNA3_WMMA=1"][..]),
+        ("qwen4_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("qwen4_qsa_idx", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("qwen4_qsa_fa_wmma", "gather", &["-DGATHER=1"]),
+        ("qwen4_qsa_fa_wmma", "int8", &["-DINT8_QK=1"]),
+        ("qwen4_qsa_fa_wmma", "gather_int8", &["-DGATHER=1", "-DINT8_QK=1"]),
+    ] {
         let tmp = format!("{out}/{shader}_combined.comp");
         let ok = Command::new("glslc")
             .args([
-                "--target-env=vulkan1.3", "-O", if variant == "gather" { "-DGATHER=1" } else { "-DRDNA3_WMMA=1" },
+                "--target-env=vulkan1.3", "-O",
+            ])
+            .args(flags)
+            .args([
                 "-o", &format!("{out}/{shader}_{variant}.spv"),
                 &tmp,
             ])

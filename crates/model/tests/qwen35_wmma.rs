@@ -130,5 +130,20 @@ fn speculative_greedy_matches_plain() -> anyhow::Result<()> {
     }
     assert_eq!(plain.len(), 37);
     assert_eq!(plain, spec);
+    if draft.is_some() {
+        // Top-k=1 takes the full-logits path without introducing sampling
+        // ambiguity. Stop inside an accepted block, then retry from scratch.
+        let cfg = model::sample::SampleCfg { temp: 0.7, top_k: 1, top_p: 1.0, min_p: 0.0 };
+        for limit in [5, 37] {
+            model.reset_state(&gpu)?;
+            let mut sampled = Vec::new();
+            let n = model.generate_dflash(&gpu, &g, &prompt, 37, 7, Some((&cfg, 17)), &mut |id| {
+                sampled.push(id);
+                sampled.len() < limit
+            })?;
+            assert_eq!(n, limit);
+            assert_eq!(sampled, plain[..limit]);
+        }
+    }
     Ok(())
 }

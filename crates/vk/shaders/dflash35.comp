@@ -109,6 +109,34 @@ void main() {
             v[dst] = packHalf2x16(x);
             o[dst] = packHalf2x16(uintBitsToFloat(uvec2(b[j],b[j+1])));
         }
+    } else if (pc.op == 30 && pc.a0 == 2u) {
+        // Optional Weaver pass. The previous two passes already selected the
+        // winner. Reduce the runner-up and full shortlist partition together.
+        uint winner = o[g], rows = pc.a2;
+        float mx = uintBitsToFloat(a[g*n+winner]);
+        float second = -3.402823e38, den = 0.0;
+        uint id = 0xffffffffu;
+        for (uint j=tid; j<n; j+=256u) {
+            float z = uintBitsToFloat(a[g*n+j]);
+            den += exp(z-mx);
+            if (j != winner && z > second) { second = z; id = j; }
+        }
+        float best = subgroupMax(second);
+        id = subgroupMin(second == best ? id : 0xffffffffu);
+        den = subgroupAdd(den);
+        if (lane == 0) { maxima[wave] = best; ids[wave] = id; sums[wave] = den; }
+        barrier();
+        if (tid == 0) {
+            uint k = 0;
+            den = sums[0];
+            for (uint i=1; i<8; i++) {
+                if (maxima[i] > maxima[k] || (maxima[i] == maxima[k] && ids[i] < ids[k])) k=i;
+                den += sums[i];
+            }
+            o[g+rows] = floatBitsToUint(1.0/den);
+            o[g+2*rows] = ids[k];
+            o[g+3*rows] = floatBitsToUint(exp(maxima[k]-mx)/den);
+        }
     } else if (pc.op == 30) { // two-pass greedy shortlist argmax
         bool first = pc.a0 == 0;
         uint row = first ? g/32 : g, id = 0xffffffffu;

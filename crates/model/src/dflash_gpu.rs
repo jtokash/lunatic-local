@@ -107,6 +107,23 @@ pub struct DraftBlockOut {
 }
 
 impl DraftBlockOut {
+    /// Wave32 verifies the alternative lazily, so it needs a useful tail
+    /// rather than spare rows in a fixed Metal verification tier.
+    pub(crate) fn wave_fork(&self) -> Option<(usize, u32)> {
+        let mut reach = 1.0;
+        let mut best = 0.0;
+        let mut fork = None;
+        for i in 0..self.top1.len().saturating_sub(1) {
+            let gain = reach * self.p2[i] * self.p1[i + 1];
+            if self.p2[i] >= 0.08 && self.top1[i] != self.top2[i] && gain > best {
+                best = gain;
+                fork = Some((i, self.top2[i]));
+            }
+            reach *= self.p1[i];
+        }
+        fork
+    }
+
     /// Closed-form survival-weighted expected-gain 2-branch `Weaver` tree planner
     /// (`zero-extra-row-in-row-branch-verify`):
     /// Never steps up above `1 + d_raw`'s verify tier (`4`, `8`, or `16`).
@@ -251,6 +268,7 @@ pub struct DFlashGpu {
     mm_lm: MmPipes,
     p_am1: usize,
     p_am2: usize,
+    p_weaver: Option<usize>,
     i_h: usize,
     i_draft_out: usize,
     mask_embd: Vec<f32>,
@@ -851,6 +869,10 @@ impl DFlashGpu {
             Elem::new(gpu, &keep[i_am_vals], &keep[i_am_idxs], &keep[i_dummy], &keep[i_dummy], &keep[i_draft_out])?.pipe,
         );
 
+        let p_weaver = if !cfg!(target_os = "macos") && std::env::var("LUNATIC_WEAVER").as_deref() == Ok("1") {
+            Some(push_pipe(&mut pipes, Elem::new(gpu, &keep[i_logits], &keep[i_dummy],
+                &keep[i_dummy], &keep[i_dummy], &keep[i_draft_out])?.pipe))
+        } else { None };
         Ok(Self {
             cfg,
             max_inject: inj_cap,
@@ -864,6 +886,7 @@ impl DFlashGpu {
             mm_lm,
             p_am1,
             p_am2,
+            p_weaver,
             i_h,
             i_draft_out,
             mask_embd,
@@ -1063,13 +1086,16 @@ impl DFlashGpu {
         let lm_f16 = u32::from(cfg!(target_os = "macos"));
         add(self.p_am1, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 0, lm_f16, nt), nt * 32, 1, true);
         add(self.p_am2, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 1, 0, nt), nt, 1, true);
+        if let Some(pi) = self.p_weaver {
+            add(pi, elementwise::push(elementwise::PF_BATCH_ARGMAX, self.draft_vocab, 0.0, 0.0, 2, 0, nt), nt, 1, true);
+        }
         Ok(())
     }
 
     pub fn read_draft_out(&self, gpu: &Gpu, block_len: usize) -> Result<DraftBlockOut> {
         let mut raw = vec![0u32; block_len * 4];
-        // Wave32 only writes greedy IDs. Do not read undefined probability/runner-up rows.
-        let rows = if cfg!(target_os = "macos") { 4 } else { 1 };
+        // The greedy-only shader leaves probability and runner-up rows unwritten.
+        let rows = if cfg!(target_os = "macos") || self.p_weaver.is_some() { 4 } else { 1 };
         gpu.read_buf(&self.keep[self.i_draft_out], bytemuck::cast_slice_mut(&mut raw[..rows * block_len]))?;
         let top1 = raw[1..block_len].iter().map(|&id| self.map_tok(id)).collect();
         let p1 = raw[block_len + 1..block_len * 2].iter().map(|&u| f32::from_bits(u)).collect();
@@ -1105,14 +1131,19 @@ impl DFlashGpu {
         pos0: u32,
         block_len: usize,
     ) -> Result<(DraftBlockOut, f64)> {
-        self.propose(gpu, g_tgt, anchor_tok, pos0, block_len)
+        self.propose(gpu, g_tgt, anchor_tok, pos0, block_len, 0)
     }
 
-    pub(crate) fn propose(&self, gpu: &Gpu, g_tgt: &Gguf, anchor_tok: u32, pos0: u32, block_len: usize) -> Result<(DraftBlockOut, f64)> {
+    pub(crate) fn propose(&self, gpu: &Gpu, g_tgt: &Gguf, anchor_tok: u32, pos0: u32, block_len: usize, inject: usize) -> Result<(DraftBlockOut, f64)> {
         self.prepare_draft_input(gpu, g_tgt, anchor_tok, block_len)?;
         let mut pushes = Vec::with_capacity(96);
         let mut pcmds = Vec::with_capacity(96);
-        self.append_draft(&mut pushes, &mut pcmds, pos0, block_len, false)?;
+        // Reuse the preceding verifier's accepted taps in the same submission
+        // as the next proposal. Never inject a rejected row.
+        if inject != 0 {
+            self.append_inject(&mut pushes, &mut pcmds, pos0 - inject as u32, inject, false)?;
+        }
+        self.append_draft(&mut pushes, &mut pcmds, pos0, block_len, inject != 0)?;
         let items: Vec<Item> = pcmds
             .iter()
             .map(|c| match *c {

@@ -18,6 +18,9 @@
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_cooperative_matrix : require
+#ifdef INT8_QK
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#endif
 
 layout(local_size_x = 256) in;
 
@@ -67,7 +70,14 @@ const uint SCF = 34u;  // 32 floats + 2 pad
 const float LOG2E = 1.4426950408889634;
 
 // LDS: sh_q (16.6 KiB) + sh_kv (16.6 KiB) + sh_s (4.35 KiB) + sh_p (2.3 KiB) + row stats = 40.3 KiB < 64 KiB!
+#ifdef INT8_QK
+// Keep Q and K packed until WMMA, with one scale per 32 channels.
+const uint SI = 68u;
+shared int qi[BR * SI], ki[BC * SI];
+shared float qs[BR * 8], ks8[BC * 8];
+#else
 shared f16vec2 sh_q[BR * SD];
+#endif
 shared f16vec2 sh_kv[BC * SD];
 shared float   sh_s[BR * SCF];
 shared f16vec2 sh_p[BR * SC];
@@ -128,6 +138,21 @@ void main() {
     // 1. Load Q[q_start..q_start+q_len, h, 0..256] pre-scaled by (1/sqrt(256)) * LOG2E for single-instruction exp2!
     float q_scale_l2 = pc.scale * LOG2E;
     for (uint r = sg; r < BR; r += 8u) {
+#ifdef INT8_QK
+        for (uint p = lane; p < 64u; p += 32u) {
+            vec4 x = vec4(0);
+            if (r < q_len) {
+                uint j = ROW(r) * HD + p * 4u;
+                x = vec4(qb.f[j], qb.f[j+1], qb.f[j+2], qb.f[j+3]);
+            }
+            float peak = max(max(abs(x.x),abs(x.y)),max(abs(x.z),abs(x.w)));
+            peak = max(peak, subgroupShuffleXor(peak, 1u));
+            peak = max(peak, subgroupShuffleXor(peak, 2u));
+            peak = max(peak, subgroupShuffleXor(peak, 4u));
+            qi[r*SI+p] = int(packSnorm4x8(peak > 0.0 ? x/peak : vec4(0)));
+            if ((p & 7u) == 0u) qs[r*8u+p/8u] = peak * (q_scale_l2/127.0);
+        }
+#else
         uint dst = r * SD;
         if (r < q_len) {
             uint base = ROW(r) * HD;
@@ -140,6 +165,7 @@ void main() {
                 sh_q[dst + p * 32u + lane] = f16vec2(0.0);
             }
         }
+#endif
     }
     if (tid < BR) {
         sh_m[tid] = -3.4e38;
@@ -203,6 +229,14 @@ void main() {
         uint k_len = min(BC, max_k_pos - k_start);
 #endif
 
+#ifdef INT8_QK
+        for (uint c = sg; c < BC; c += 8u) {
+            uint kb = kv_layer_base + KEY(c) * slot_stride + kvh * head_u32;
+            ki[c*SI+lane] = c < k_len ? int(kv.u[kb+4u+lane]) : 0;
+            ki[c*SI+lane+32u] = c < k_len ? int(kv.u[kb+36u+lane]) : 0;
+            if (lane < 8u) ks8[c*8u+lane] = c < k_len ? unpackHalf2x16(kv.u[kb+lane/2u])[lane&1u] : 0.0;
+        }
+#else
         // 2. Load K[k_start..k_start+k_len] into sh_kv
         for (uint c = sg; c < BC; c += 8u) {
             uint dst = c * SD;
@@ -215,11 +249,33 @@ void main() {
                 }
             }
         }
+#endif
         barrier();
 
         // 3. Compute S[32, 32] = Q @ K^T via 4 Wave32 subgroups (sg_d < 2 -> 2x2 tiles of 16x16)!
         if (sg_d < 2u) {
             uint c0 = sg_d * 16u;
+#ifdef INT8_QK
+            float s_tile[8];
+            [[unroll]] for (uint e=0u; e<8u; e++) s_tile[e] = 0.0;
+            for (uint block=0u; block<8u; block++) {
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa;
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb;
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> dot32 =
+                    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+                [[unroll]] for (uint halfBlock=0u; halfBlock<2u; halfBlock++) {
+                    uint off = 8u*block + 4u*halfBlock;
+                    coopMatLoad(qa, qi, r0*SI+off, SI, gl_CooperativeMatrixLayoutRowMajor);
+                    coopMatLoad(kb, ki, c0*SI+off, SI, gl_CooperativeMatrixLayoutColumnMajor);
+                    dot32 = coopMatMulAdd(qa, kb, dot32);
+                }
+                float dk = ks8[(c0+col_id)*8u+block];
+                [[unroll]] for (uint e=0u; e<8u; e++) {
+                    uint r = r0 + row_half + 2u*e;
+                    s_tile[e] += float(dot32[e]) * (qs[r*8u+block] * dk);
+                }
+            }
+#else
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> s_tile =
                 coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
             [[unroll]] for (uint ks = 0u; ks < 16u; ++ks) {
@@ -227,6 +283,7 @@ void main() {
                 coopMatLoad(mb, sh_kv, c0 * SD + ks * 8u, SD, gl_CooperativeMatrixLayoutColumnMajor);
                 s_tile = coopMatMulAdd(ma, mb, s_tile);
             }
+#endif
             uint col = c0 + col_id;
 #ifdef GATHER
             [[unroll]] for (uint e = 0u; e < 8u; ++e) {

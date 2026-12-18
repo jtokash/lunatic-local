@@ -1425,8 +1425,14 @@ impl Engine {
                                     }
                                 }
                             }
-                            if greedy && q35.has_dflash() {
-                                q35.generate_stream_dflash(gpu, g, ids, max_new, *nd, &mut s)?;
+                            let sample_draft = std::env::var("LUNATIC_SPEC_SAMPLE").as_deref() == Ok("1");
+                            if *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
+                                && (greedy || sample_draft) && !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
+                                && std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1") {
+                                q35.generate_adaptive(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                cached = q35.last_prefix_hit;
+                            } else if q35.has_dflash() && (greedy || sample_draft) {
+                                q35.generate_dflash(gpu, g, ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
                             } else {
                                 let use_mtp = greedy && q35.has_mtp && *nd > 0;

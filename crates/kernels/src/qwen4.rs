@@ -225,6 +225,12 @@ pub struct PcQ4QsaFa {
     pub tmask_stride: u32,
 }
 
+#[cfg(not(target_os = "macos"))]
+fn int8_qk(gpu: &Gpu, kv_q8: bool) -> bool {
+    kv_q8 && use_qsa_wave32(gpu) && gpu.coop_mat_i8_rdna3
+        && std::env::var("LUNATIC_QSA_INT8").as_deref() == Ok("1")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_qsa_fa_opt(
     gpu: &Gpu,
@@ -239,8 +245,13 @@ pub fn pipe_q4_qsa_fa_opt(
     tmask: &Buf,
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
+    let shader = if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV };
+    #[cfg(not(target_os = "macos"))]
+    let shader = if int8_qk(gpu, kv_q8) {
+        &include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_int8.spv"))[..]
+    } else { shader };
     gpu.new_pipe_sg(
-        if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV },
+        shader,
         &[q_buf, gate, kv_cache, out_f16, frame, smask, tmask],
         32,
         256,
@@ -286,7 +297,11 @@ pub fn pipe_q4_qsa_fa_sparse(
     #[cfg(not(target_os = "macos"))]
     if use_qsa_wave32(gpu) {
         return gpu.new_pipe_sg(
-            include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_gather.spv")),
+            if int8_qk(gpu, kv_q8) {
+                include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_gather_int8.spv"))
+            } else {
+                include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_gather.spv"))
+            },
             &[q_buf, gate, kv_cache, out_f16, frame, union_blks], 28, 256,
             &[(0, kv_q8 as u32)], 32,
         );
