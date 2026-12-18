@@ -42,13 +42,22 @@ fn vit_ops_qwen3vl_and_inkling2v_parity() {
         let b_out = gpu.alloc((n * e * 2) as u64).unwrap();
 
         let p_rope = pipe_vit_op(&gpu, VIT_OP_BIAS_ROPE_QKV, &b_qkv, &b_b, &b_pos, &dummy, &b_q, &b_k, &b_v, &dummy).unwrap();
-        let p_attn = pipe_vit_op(&gpu, VIT_OP_ATTN_BIDIR_F16, &b_q, &b_k, &b_v, &b_out, &dummy, &dummy, &dummy, &dummy).unwrap();
         let sc = 1.0 / (d as f32).sqrt();
         let push_r = q4_op_push(VIT_OP_BIAS_ROPE_QKV, n as u32, h as u32, d as u32, e as u32, 0, 10000.0, 0.0);
-        let push_a = q4_op_push(VIT_OP_ATTN_BIDIR_F16, n as u32, h as u32, d as u32, 0, 0, sc, 0.0);
+        // Wave32 RoPE writes padded FP16 heads, not the compact FP32
+        // buffers consumed by the generic attention shader.
+        let (p_attn, push_a, tile) = if use_vit_wmma(&gpu) {
+            use kernels::cohere_asr::{cohere_push, pipe_cohere_op_spec, COHERE_OP_ENC_ATTN};
+            let pipe = pipe_cohere_op_spec(&gpu, COHERE_OP_ENC_ATTN, d.next_multiple_of(32) as u32, 64,
+                &b_q, &b_k, &b_v, &b_out, &dummy, &dummy, &dummy).unwrap();
+            (pipe, cohere_push(n as u32, h as u32, d as u32, 0, 0, 0, sc, 0.0), 32)
+        } else {
+            let pipe = pipe_vit_op(&gpu, VIT_OP_ATTN_BIDIR_F16, &b_q, &b_k, &b_v, &b_out, &dummy, &dummy, &dummy, &dummy).unwrap();
+            (pipe, q4_op_push(VIT_OP_ATTN_BIDIR_F16, n as u32, h as u32, d as u32, 0, 0, sc, 0.0), 8)
+        };
         gpu.run_items(&[
             Item::Dispatch2(&p_rope, &push_r, h as u32, n as u32, false),
-            Item::Dispatch2(&p_attn, &push_a, (n as u32).div_ceil(8), h as u32, true),
+            Item::Dispatch2(&p_attn, &push_a, (n as u32).div_ceil(tile), h as u32, true),
         ], 1).unwrap();
 
         let mut got_u16 = vec![0u16; n * e];
