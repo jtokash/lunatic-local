@@ -11,9 +11,9 @@ path = "src/lib.rs"
 
 [features]
 default = ["vulkan"]
-vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan"]
-metal = ["vulkan", "model/metal", "serve/metal"]
-cuda = ["serve/cuda", "dep:cuda", "cuda/cuda"]
+vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan", "lunatic-asr/vulkan"]
+metal = ["vulkan", "model/metal", "serve/metal", "lunatic-asr/metal"]
+cuda = ["serve/cuda", "dep:cuda", "cuda/cuda", "lunatic-asr/cuda"]
 
 [[bin]]
 name = "m_batch_probe"
@@ -81,6 +81,7 @@ path = "src/bin/perf_verify.rs"
 required-features = ["vulkan"]
 
 [dependencies]
+lunatic-asr = { path = "../lunatic-asr", default-features = false, optional = true }
 anyhow.workspace = true
 cuda = { path = "../cuda", optional = true }
 gguf = { path = "../gguf" }

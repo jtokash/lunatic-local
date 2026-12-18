@@ -111,7 +111,14 @@ impl AgreementState {
             };
 
             let mut cur = self.history.last().cloned().unwrap_or_default();
-            let mut commit_n = lcp;
+            // Two decodes can agree on a cut-off word (e.g. “you” before “your”).
+            let mut commit_n = if lcp == cur.len() && cur.last().is_some_and(|w| {
+                w.end > self.buffer_offset_s + buffered_s - 0.5
+            }) {
+                lcp.saturating_sub(1)
+            } else {
+                lcp
+            };
 
             // Safety valve: if the audio buffer exceeded `max_window_s` and nothing agreed yet,
             // force-commit the older half of the current hypothesis so latency stays bounded.
@@ -144,25 +151,16 @@ impl AgreementState {
 
         // Compute how much PCM can be safely trimmed from the front of the rolling buffer.
         let mut trim_samples = 0usize;
-        if !is_final {
-            if let Some(last) = self.committed_words.last() {
-                let target_offset = (last.end - self.trim_margin_s).max(self.buffer_offset_s);
-                let advance_s = target_offset - self.buffer_offset_s;
-                // Trim once we can reclaim >= 1.0s (or when approaching max_window_s).
-                if advance_s >= 1.0 || (buffered_s >= self.max_window_s * 0.85 && advance_s > 0.25) {
-                    let max_trim_s = (buffered_s - 0.5).max(0.0);
-                    let actual_advance = advance_s.min(max_trim_s);
-                    if actual_advance > 0.0 {
-                        trim_samples = (actual_advance * SAMPLE_RATE as f64) as usize;
-                        self.buffer_offset_s += trim_samples as f64 / SAMPLE_RATE as f64;
-                    }
-                }
-            } else if buffered_s >= self.max_window_s {
-                // Pure silence / no words decoded: slide the window forward by half.
-                let slide_s = self.max_window_s * 0.5;
-                trim_samples = (slide_s * SAMPLE_RATE as f64) as usize;
-                self.buffer_offset_s += trim_samples as f64 / SAMPLE_RATE as f64;
-            }
+        // Keep sentence context: decoding only a short trailing margin can invent words.
+        if !is_final && buffered_s >= self.max_window_s {
+            let half = self.max_window_s * 0.5;
+            let safe = self.committed_words.last().map_or(0., |w| {
+                (w.end - self.trim_margin_s - self.buffer_offset_s).max(0.)
+            });
+            let advance = if remaining_partial.is_empty() { half } else { safe.min(half) };
+            let advance = advance.max(buffered_s - self.max_window_s);
+            trim_samples = (advance * SAMPLE_RATE as f64) as usize;
+            self.buffer_offset_s += trim_samples as f64 / SAMPLE_RATE as f64;
         }
 
         let partial = join_words(&remaining_partial, !self.committed_text.is_empty());
@@ -184,7 +182,7 @@ impl AgreementState {
         let last_end = self.committed_words.last().unwrap().end;
         // 1. Drop words whose midpoint is strictly before the last committed word's end
         //    if they match a recent committed suffix, or match the exact committed suffix text.
-        let max_k = self.committed_words.len().min(words.len()).min(8);
+        let max_k = self.committed_words.len().min(words.len());
         for k in (1..=max_k).rev() {
             let comm_suf = &self.committed_words[self.committed_words.len() - k..];
             let cand_pre = &words[..k];
@@ -292,9 +290,9 @@ impl<'a> AsrStream<'a> {
         self.run_step(false)
     }
 
-    /// Force a decode step on currently buffered audio even if `< step_s` has accumulated.
+    /// Decode any new audio even if less than `step_s` has accumulated.
     pub fn flush(&mut self) -> Result<StreamUpdate> {
-        if self.pcm_buf.is_empty() {
+        if self.pending_samples == 0 {
             return Ok(self.state.current_update());
         }
         self.run_step(false)
@@ -303,12 +301,14 @@ impl<'a> AsrStream<'a> {
     /// Finalize the stream: decode any remaining tail audio, commit all remaining partial words,
     /// and release the internal PCM buffer.
     pub fn finalize(mut self) -> Result<StreamUpdate> {
-        if self.pcm_buf.is_empty() {
-            return Ok(self.state.current_update());
+        if self.pending_samples != 0 {
+            return self.run_step(true);
         }
-        let update = self.run_step(true)?;
-        self.pcm_buf.clear();
-        self.pending_samples = 0;
+        // The last decode already covered the tail. Do not decode the trimmed overlap again.
+        let mut update = self.state.current_update();
+        update.committed.push_str(&update.partial);
+        update.committed_delta = std::mem::take(&mut update.partial);
+        update.committed_words = std::mem::take(&mut update.partial_words);
         Ok(update)
     }
 
@@ -318,8 +318,8 @@ impl<'a> AsrStream<'a> {
     }
 
     fn run_step(&mut self, is_final: bool) -> Result<StreamUpdate> {
-        self.pending_samples = 0;
         let (text, tm) = self.engine.transcribe(&self.pcm_buf, &self.cfg.transcribe)?;
+        self.pending_samples = 0;
         let offset = self.state.buffer_offset_s;
         let mut words = if !tm.words.is_empty() {
             tm.words
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(u3.committed_delta, " brown fox");
         assert_eq!(u3.committed, "The quick brown fox");
         assert_eq!(u3.partial, " jumps");
-        assert!(trim3 > 0, "expected PCM trim after committing up to 1.6s");
+        assert_eq!(trim3, 0, "keep speech context while the window fits");
 
         // Finalize: commits remaining "jumps" cleanly without duplicating "fox".
         let (uf, _) = st.ingest_hypothesis(
@@ -426,6 +426,36 @@ mod tests {
         assert_eq!(u2.partial, "好。");
         let (uf, _) = st.ingest_hypothesis(vec![wt("真", 0.9, 1.1), wt("好。", 1.1, 1.5)], 1.0, true);
         assert_eq!(uf.committed, "今天天氣真好。");
+    }
+
+    #[test]
+    fn incomplete_last_word_stays_partial_until_it_has_context() {
+        let mut st = AgreementState::new(2, 0.15, 20.0);
+        for end in [1., 1.5] {
+            st.ingest_hypothesis(vec![wt("for", 0., 0.5), wt("you", 0.5, end)], end, false);
+        }
+        let (u, _) = st.ingest_hypothesis(vec![wt("for", 0., 0.5), wt("your", 0.5, 1.6), wt("country", 1.6, 2.)], 2., true);
+        assert_eq!(u.committed, "for your country");
+    }
+
+    #[test]
+    fn repeated_full_window_does_not_recommit_words_when_estimates_drift() {
+        let mut state = AgreementState::new(2, 0.15, 20.0);
+        let words: Vec<_> = (0..12).map(|i| wt(&format!("word{i}"), i as f64, i as f64 + 0.5)).collect();
+        for _ in 0..2 { state.ingest_hypothesis(words.clone(), 12., false); }
+        let (u, _) = state.ingest_hypothesis(words, 12., true);
+        assert!(u.committed_delta.is_empty());
+    }
+
+    #[test]
+    fn silence_after_speech_still_trims_pcm() {
+        let mut state = AgreementState::new(2, 0.15, 4.0);
+        for _ in 0..2 {
+            state.ingest_hypothesis(vec![wt("hello", 0., 1.5)], 2., false);
+        }
+        assert_eq!(state.committed_text, "hello");
+        let (_, trim) = state.ingest_hypothesis(vec![], 4., false);
+        assert!(trim >= SAMPLE_RATE as usize);
     }
 
     #[test]

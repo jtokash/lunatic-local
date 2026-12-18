@@ -557,6 +557,16 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 | Nemotron 3.5 ASR Streaming 0.6B | 520 | 1418 / 250 | 57.1 | 192.6× |
 | Whisper Large v3 | 1556 | 3405 / 514 | 522.7 | 21.0× |
 
+**Shared ASR engine:** The CLI, JSONL worker, HTTP server and speech benchmarks use `lunatic_asr::AsrEngine` from `crates/lunatic-asr`. The CLI and HTTP server default to `q4_1`. With `AsrEngine::load(dir, None, None)`, Cohere and Whisper use `hybrid` (F16 encoder, Q8_0 decoder), and Nemotron uses `q4_1`. Pass `Some("q4_1")` to match the CLI. `GET /v1/models` advertises `audio/translations` for Whisper Large v3, **not** Turbo, Cohere or Nemotron. Unsupported translation requests return HTTP 400.
+
+For incremental Rust transcription, call `engine.stream(Default::default())`, push 16 kHz mono `f32` samples with `push_pcm`, then call `finalize`. Append only `committed_delta`; `partial` may change. This re-decodes a rolling audio window, not a stateful network stream. The default step is 0.5 s and the window is 20 s. Keep pushes small. Whisper timestamps are estimates. Run the optional B390 checkpoint checks with:
+
+```bash
+ASR_MODELS="$PWD/models" ASR_JFK=/path/to/jfk.wav cargo test --release --locked \
+  -p lunatic-asr --no-default-features --features vulkan --test live -- \
+  --ignored --nocapture --test-threads=1
+```
+
 **ASR weight cache:** On first load, the CLI and benchmark tools write `.lunatic-<model>-<quantization>.asrc` inside the checkpoint directory. Subsequent launches memory-map the packed matrices and skip requantization. The first load includes the cost of writing the cache. Each quantization uses a separate file; keep the original safetensors. Changes to checkpoint shard metadata, the index, configuration, or packing layout invalidate cached data. Checksums detect damaged matrices. Read-only directories still work without writing a cache. Set `LUNATIC_ASR_CACHE=0` to bypass both reads and writes, or remove `.asrc` files to reclaim disk space. No audio or transcripts are stored in these files.
 
 ```bash

@@ -9,11 +9,8 @@ fn main() {
 #[cfg(feature = "vulkan")]
 fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
-    use model::cohere_asr::CohereQuant;
-    use model::cohere_audio::load_wav_16k_mono;
-    use model::whisper_gpu::WhisperGpu;
+    use lunatic_asr::{load_wav_16k_mono, AsrEngine, ModelFamily, Task, TranscribeOptions};
     use std::path::PathBuf;
-    use vk::Gpu;
 
     let args: Vec<String> = std::env::args().collect();
     let flag_s = |k: &str| args.windows(2).find(|w| w[0] == k).map(|w| w[1].clone());
@@ -31,7 +28,7 @@ fn main() -> anyhow::Result<()> {
     let wav_path = PathBuf::from(flag_s("--wav").context("--wav <FILE> required")?);
     let lang = flag_s("--lang");
     let task = flag_s("--task").unwrap_or_else(|| "transcribe".into());
-    let quant = CohereQuant::from_str(&flag_s("--quant").unwrap_or_else(|| "q4_1".into()))?;
+    let quant = flag_s("--quant").unwrap_or_else(|| "q4_1".into());
     let runs = flag_u("--runs", 3).max(1);
     let warmup = flag_u("--warmup", 1);
     let max_tokens = flag_u("--max-tokens", 444);
@@ -41,17 +38,18 @@ fn main() -> anyhow::Result<()> {
         bail!("empty audio file {}", wav_path.display());
     }
 
-    let gpu = Gpu::new()?;
-    let mut engine = WhisperGpu::load(&gpu, &model_dir, quant)?;
+    anyhow::ensure!(lunatic_asr::inspect_model(&model_dir)?.is_some_and(|m| m.family == ModelFamily::Whisper), "expected Whisper checkpoint");
+    let mut engine = AsrEngine::load(&model_dir, Some(&quant), None)?;
+    let opts = TranscribeOptions { language: lang, task: Task::from_str(&task)?, max_tokens, ..Default::default() };
 
     for _ in 0..warmup {
-        let _ = engine.transcribe(&gpu, &pcm, lang.as_deref(), &task, max_tokens)?;
+        let _ = engine.transcribe(&pcm, &opts)?;
     }
 
     let mut timings = Vec::with_capacity(runs);
     let mut last_text = String::new();
     for _ in 0..runs {
-        let (text, tm) = engine.transcribe(&gpu, &pcm, lang.as_deref(), &task, max_tokens)?;
+        let (text, tm) = engine.transcribe(&pcm, &opts)?;
         last_text = text;
         timings.push(tm);
     }

@@ -99,7 +99,7 @@ pub fn devices() -> Vec<DeviceInfo> {
     {
         if let Ok(vk_devs) = vk::enumerate_devices() {
             for (idx, d) in vk_devs.into_iter().enumerate() {
-                if d.device_type == vk::VkDeviceKind::Cpu {
+                if !d.supports_asr || d.device_type == vk::VkDeviceKind::Cpu {
                     continue;
                 }
                 if d.vendor_id == 0x10de && has_cuda_nvidia {
@@ -228,6 +228,9 @@ pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
             default_quant: "q4_1",
         }))
     } else if cfg_txt.contains("\"whisper\"") {
+        let cfg = model::whisper::WhisperConfig::from_dir(dir)?;
+        // Large v3 Turbo accepts the task token but was not trained for translation.
+        let turbo = cfg.d_model == 1280 && cfg.dec_layers == 4;
         Ok(Some(ModelInfo {
             name,
             family: ModelFamily::Whisper,
@@ -235,7 +238,7 @@ pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
             languages: WHISPER_LANGUAGES,
             supports_streaming: true,
             timestamps: TimestampQuality::Estimated,
-            supports_translate: true,
+            supports_translate: !turbo,
             default_quant: "hybrid",
         }))
     } else {
@@ -243,7 +246,7 @@ pub fn inspect_model(dir: &Path) -> Result<Option<ModelInfo>> {
     }
 }
 
-/// ASR task mode (Whisper supports both `Transcribe` and `Translate` to English).
+/// ASR task mode (Whisper Large v3, not Turbo, supports translation to English).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Task {
     #[default]
@@ -373,7 +376,7 @@ impl AsrEngine {
             Ok(Self { info, inner })
         }
 
-        #[cfg(not(any(feature = "gpu", feature = "cuda")))]
+        #[cfg(not(feature = "gpu"))]
         {
             let _ = (quant_s, device);
             bail!("lunatic-asr built without any GPU backend; enable `metal`, `vulkan`, `gpu`, or `cuda`")
@@ -453,11 +456,22 @@ mod tests {
         assert!(info.supports_streaming);
         assert_eq!(info.timestamps, TimestampQuality::Exact);
 
-        std::fs::write(dir.path().join("config.json"), r#"{"model_type": "whisper"}"#).unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"whisper","decoder_layers":4,"d_model":1280}"#).unwrap();
+        assert!(!inspect_model(dir.path()).unwrap().unwrap().supports_translate);
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"whisper","decoder_layers":32}"#).unwrap();
         let info = inspect_model(dir.path()).unwrap().unwrap();
         assert_eq!(info.family, ModelFamily::Whisper);
         assert!(info.supports_translate);
         assert_eq!(info.timestamps, TimestampQuality::Estimated);
+    }
+
+    #[cfg(all(feature = "gpu", target_os = "linux"))]
+    #[test]
+    fn vulkan_discovery_requires_asr_capabilities() {
+        let Ok(probes) = vk::enumerate_devices() else { return };
+        for device in devices().into_iter().filter(|d| d.backend == BackendKind::Vulkan) {
+            assert!(probes[device.id].supports_asr);
+        }
     }
 
     #[test]

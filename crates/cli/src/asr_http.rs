@@ -12,32 +12,14 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crate::asr::{Engine, Model};
+use lunatic_asr::{AsrEngine as Engine, Task, TranscribeOptions};
 
-/// Detect whether `dir/config.json` is a supported ASR model directory and build its `Model` enum.
-pub fn detect_asr_model(dir: &Path, quant_s: &str) -> Result<Option<(Model, String)>> {
-    let cfg_path = dir.join("config.json");
-    if !cfg_path.is_file() {
-        return Ok(None);
-    }
-    let cfg_txt = std::fs::read_to_string(&cfg_path)
-        .with_context(|| format!("read {}", cfg_path.display()))?;
-    let name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asr-model")
-        .to_string();
-    if cfg_txt.contains("\"cohere_asr_v2\"") {
-        Ok(Some((Model::Cohere(model::cohere_asr::CohereQuant::from_str(quant_s)?), name)))
-    } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
-        Ok(Some((Model::Nemotron(model::cohere_asr::WeightFmt::from_str(quant_s)?), name)))
-    } else {
-        #[cfg(feature = "vulkan")]
-        if cfg_txt.contains("\"whisper\"") {
-            return Ok(Some((Model::Whisper(model::cohere_asr::CohereQuant::from_str(quant_s)?), name)));
-        }
-        Ok(None)
-    }
+fn request_task(path: &str, requested: Option<&str>, supports_translate: bool) -> Result<Task> {
+    let translations = path == "/v1/audio/translations";
+    let task = Task::from_str(requested.unwrap_or(if translations { "translate" } else { "transcribe" }))?;
+    anyhow::ensure!(!translations || task == Task::Translate, "translations require task=translate");
+    anyhow::ensure!(task != Task::Translate || supports_translate, "model does not support translation");
+    Ok(task)
 }
 
 /// Build the OpenAI-compatible response payload (`json`, `verbose_json`, or `text`).
@@ -59,6 +41,11 @@ pub fn format_transcription_response_with_opts(
     response_format: &str,
     leading_space_words: bool,
 ) -> (String, &'static str) {
+    format_response(text, tm, lang, response_format, leading_space_words, Task::Transcribe)
+}
+
+fn format_response(text: &str, tm: &CohereTiming, lang: Option<&str>, response_format: &str,
+                   leading_space_words: bool, task: Task) -> (String, &'static str) {
     match response_format {
         "text" => (format!("{text}\n"), "text/plain; charset=utf-8"),
         "verbose_json" => {
@@ -81,7 +68,7 @@ pub fn format_transcription_response_with_opts(
                 .collect();
             let dur = (tm.audio_s * 1000.0).round() / 1000.0;
             let body = json!({
-                "task": "transcribe",
+                "task": task.as_str(),
                 "language": lang.unwrap_or("auto"),
                 "duration": dur,
                 "text": text,
@@ -173,7 +160,9 @@ fn handle_jsonl_line(
         bail!("JSON line must include 'wav', 'wav_base64', 'pcm_s16le_base64', or 'pcm_f32le_base64'");
     };
 
-    let (text, tm) = engine.transcribe(&pcm, lang, mode, max_tokens)?;
+    let (text, tm) = engine.transcribe(&pcm, &TranscribeOptions {
+        language: lang.map(str::to_owned), mode: mode.to_owned(), max_tokens, ..Default::default()
+    })?;
     let (body, _) = format_transcription_response(&text, &tm, lang, "verbose_json");
     Ok(serde_json::from_str(&body)?)
 }
@@ -187,6 +176,7 @@ pub fn serve_asr_http(
     default_max_tokens: usize,
 ) -> Result<()> {
     let listener = TcpListener::bind(bind_addr).with_context(|| format!("bind {bind_addr}"))?;
+    let supports_translate = engine.info().supports_translate;
     let engine = Arc::new(Mutex::new(engine));
     println!(
         "serving ASR on http://{bind_addr} (model={model_name}; POST /v1/audio/transcriptions, GET /v1/models, GET /health)"
@@ -197,7 +187,7 @@ pub fn serve_asr_http(
         let mname = model_name.clone();
         let dmode = default_mode.clone();
         std::thread::spawn(move || {
-            let _ = handle_conn(stream, &mname, &eng, &dmode, default_max_tokens);
+            let _ = handle_conn(stream, &mname, &eng, &dmode, default_max_tokens, supports_translate);
         });
     }
     Ok(())
@@ -209,6 +199,7 @@ fn handle_conn(
     engine: &Arc<Mutex<Engine>>,
     default_mode: &str,
     default_max_tokens: usize,
+    supports_translate: bool,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -257,18 +248,13 @@ fn handle_conn(
                     "id": model_name,
                     "object": "model",
                     "owned_by": "lunatic-local",
-                    "surfaces": ["audio/transcriptions", "audio/translations"]
+                    "surfaces": if supports_translate { vec!["audio/transcriptions", "audio/translations"] } else { vec!["audio/transcriptions"] }
                 }]
             })
             .to_string();
             write_http(&mut stream, 200, "OK", "application/json", body.as_bytes())?;
         }
         ("POST", "/v1/audio/transcriptions") | ("POST", "/v1/audio/translations") => {
-            let mut task = if path == "/v1/audio/translations" {
-                "translate".to_string()
-            } else {
-                "transcribe".to_string()
-            };
             let body = match read_http_body(&mut reader, &headers) {
                 Ok(b) => b,
                 Err(e) => {
@@ -295,11 +281,7 @@ fn handle_conn(
                 .get("mode")
                 .cloned()
                 .unwrap_or_else(|| default_mode.to_string());
-            if let Some(t) = qparams.get("task") {
-                if t == "translate" || t == "transcribe" {
-                    task = t.clone();
-                }
-            }
+            let mut requested = qparams.get("task").map(String::as_str);
             let mut max_tokens = qparams
                 .get("max_tokens")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -336,12 +318,7 @@ fn handle_conn(
                     }
                 }
                 if let Some(v) = fields.get("task") {
-                    if let Ok(s) = std::str::from_utf8(v) {
-                        let t = s.trim();
-                        if t == "translate" || t == "transcribe" {
-                            task = t.to_string();
-                        }
-                    }
+                    requested = Some(std::str::from_utf8(v).unwrap_or_default().trim());
                 }
                 if let Some(v) = fields.get("max_tokens") {
                     if let Ok(s) = std::str::from_utf8(v) {
@@ -370,6 +347,13 @@ fn handle_conn(
                 decode_audio_16k_mono(&body).map(|(p, _)| p)
             };
 
+            let task = match request_task(path, requested, supports_translate) {
+                Ok(task) => task,
+                Err(e) => {
+                    let err = json!({ "error": { "message": e.to_string() } }).to_string();
+                    return write_http(&mut stream, 400, "Bad Request", "application/json", err.as_bytes());
+                }
+            };
             let pcm = match pcm_res {
                 Ok(p) if !p.is_empty() => p,
                 Ok(_) => {
@@ -388,16 +372,19 @@ fn handle_conn(
                 let mut guard = engine
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ASR engine lock poisoned"))?;
-                guard.transcribe_with_task(&pcm, lang.as_deref(), &mode, &task, max_tokens)
+                guard.transcribe(&pcm, &TranscribeOptions {
+                    language: lang.clone(), mode, task, max_tokens, ..Default::default()
+                })
             };
             match res {
                 Ok((text, tm)) => {
-                    let (resp_body, resp_ct) = format_transcription_response_with_opts(
+                    let (resp_body, resp_ct) = format_response(
                         &text,
                         &tm,
                         lang.as_deref(),
                         &response_format,
                         leading_space_words,
+                        task,
                     );
                     write_http(&mut stream, 200, "OK", resp_ct, resp_body.as_bytes())?;
                 }
@@ -620,6 +607,18 @@ fn decode_base64(input: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_requires_model_support() {
+        for path in ["/v1/audio/translations", "/v1/audio/transcriptions"] {
+            assert!(request_task(path, Some("translate"), false).is_err());
+            assert_eq!(request_task(path, Some("translate"), true).unwrap(), Task::Translate);
+        }
+        assert!(request_task("/v1/audio/translations", Some("transcribe"), true).is_err());
+        assert!(request_task("/v1/audio/transcriptions", Some("invalid"), true).is_err());
+        assert_eq!(request_task("/v1/audio/transcriptions", None, false).unwrap(), Task::Transcribe);
+        assert_eq!(request_task("/v1/audio/translations", None, true).unwrap(), Task::Translate);
+    }
 
     #[test]
     fn multipart_extracts_file_and_fields() {

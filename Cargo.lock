@@ -514,6 +514,7 @@ dependencies = [
  "gguf",
  "half",
  "kernels",
+ "lunatic-asr",
  "model",
  "quant",
  "serde_json",
