@@ -153,13 +153,6 @@ const BLACKWELL_HW: &[&str] = &[
     "nvidia-dgx-spark",
 ];
 
-const METAL_AND_VULKAN_HW: &[&str] = &[
-    "apple-silicon",
-    "amd-rdna-apu",
-    "amd-rdna-dgpu",
-    "intel-arc",
-];
-
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
@@ -759,14 +752,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "Metal & Vulkan ASR",
+        features: "Metal, Vulkan & CUDA ASR (Large v3 & v3 Turbo)",
         quants: &[
             QuantEntry {
                 name: "hybrid",
                 weights_gib: 1.4,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "default mixed quant",
             },
             QuantEntry {
@@ -774,7 +767,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 1.1,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "compact 4-bit",
             },
             QuantEntry {
@@ -782,7 +775,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 1.9,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "8-bit",
             },
             QuantEntry {
@@ -790,7 +783,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 3.1,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "full FP16 weights",
             },
         ],
