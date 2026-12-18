@@ -281,9 +281,9 @@ USAGE:
   lunatic-local transcribe <model_dir> --stdin-jsonl [OPTIONS]
 
 MODELS:
-  Cohere Transcribe 2.0 Nano / Full or NVIDIA Nemotron 3.5 ASR Streaming 0.6B
-  on NVIDIA CUDA, Intel Arc XMX, AMD RDNA WMMA or Apple Silicon Metal.
-  Whisper Large v3 / Turbo on Intel Arc XMX, AMD RDNA WMMA or Apple Silicon Metal.
+  Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B,
+  and Whisper Large v3 / Turbo on NVIDIA CUDA, Intel Arc XMX, AMD RDNA WMMA
+  or Apple Silicon Metal.
 
 OPTIONS:
   --device <N>        Select a CUDA device

@@ -153,13 +153,6 @@ const BLACKWELL_HW: &[&str] = &[
     "nvidia-dgx-spark",
 ];
 
-const METAL_AND_VULKAN_HW: &[&str] = &[
-    "apple-silicon",
-    "amd-rdna-apu",
-    "amd-rdna-dgpu",
-    "intel-arc",
-];
-
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
@@ -247,10 +240,10 @@ impl ModelSpec {
 }
 
 // Encoder-decoder profiles in GiB, before the per-model scratch allowance.
-const fn speech_presets(hw: &'static [&'static str], [q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 4] {
+const fn speech_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 4] {
     let base = QuantEntry {
         name: "q4_1", weights_gib: q4, recommended: true, min_tp: 1,
-        hardware_ids: hw, notes: "CLI and HTTP default",
+        hardware_ids: ALL_HW, notes: "CLI and HTTP default",
     };
     [
         base,
@@ -684,7 +677,7 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "multilingual transcription, verbatim/clean modes",
-        quants: &speech_presets(ALL_HW, [0.25, 0.45, 0.85, 0.82]),
+        quants: &speech_presets([0.25, 0.45, 0.85, 0.82]),
     },
     ModelSpec {
         id: "cohere-transcribe-2.0",
@@ -699,7 +692,7 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "multilingual transcription, verbatim/clean modes",
-        quants: &speech_presets(ALL_HW, [1.2, 2.2, 4.0, 3.9]),
+        quants: &speech_presets([1.2, 2.2, 4.0, 3.9]),
     },
     ModelSpec {
         id: "nemotron-3.5-asr",
@@ -762,7 +755,7 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "multilingual transcription only",
-        quants: &speech_presets(METAL_AND_VULKAN_HW, [0.5, 0.85, 1.55, 1.5]),
+        quants: &speech_presets([0.5, 0.85, 1.55, 1.5]),
     },
     ModelSpec {
         id: "whisper-large-v3",
@@ -777,7 +770,7 @@ pub const MODELS: &[ModelSpec] = &[
         supports_vision: false,
         supports_tp: false,
         features: "multilingual transcription and translation to English",
-        quants: &speech_presets(METAL_AND_VULKAN_HW, [1.2, 1.9, 3.1, 2.45]),
+        quants: &speech_presets([1.2, 1.9, 3.1, 2.45]),
     },
 ];
 
@@ -1015,10 +1008,10 @@ mod tests {
             let rendered: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
-            assert_eq!(rows.len(), if hw.backend == BackendKind::Cuda { 3 } else { 5 });
+            assert_eq!(rows.len(), 5, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
-                assert!(hw.backend != BackendKind::Cuda || !id.starts_with("whisper"));
+                assert_eq!(row["quantizations"].as_array().unwrap().len(), 4);
                 assert_eq!(row["supports_translate"], id == "whisper-large-v3");
                 let recommended: Vec<_> = row["quantizations"].as_array().unwrap().iter()
                     .filter(|q| q["recommended"] == true).map(|q| q["name"].as_str().unwrap()).collect();

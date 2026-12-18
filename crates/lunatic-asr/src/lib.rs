@@ -304,6 +304,8 @@ enum BackendEngine {
     CohereCuda(cuda::CohereAsrCuda),
     #[cfg(feature = "cuda")]
     NemotronCuda(cuda::NemotronAsrCuda),
+    #[cfg(feature = "cuda")]
+    WhisperCuda(cuda::WhisperCuda),
     // Field order matters: drop the model and its buffers before dropping `vk::Gpu`.
     #[cfg(feature = "gpu")]
     Cohere(model::cohere_asr_gpu::CohereAsrGpu, vk::Gpu),
@@ -350,11 +352,15 @@ impl AsrEngine {
                     return Ok(Self { info, inner: BackendEngine::NemotronCuda(e) });
                 }
                 ModelFamily::Whisper => {
-                    #[cfg(not(feature = "gpu"))]
-                    bail!("Whisper requires the `gpu` (Metal / Vulkan) feature");
+                    let q = CohereQuant::from_str(quant_s)?;
+                    let e = cuda::WhisperCuda::load(dir, q, device)?;
+                    return Ok(Self { info, inner: BackendEngine::WhisperCuda(e) });
                 }
             }
         }
+
+        #[cfg(all(feature = "cuda", not(feature = "gpu")))]
+        unreachable!();
 
         #[cfg(feature = "gpu")]
         {
@@ -377,7 +383,7 @@ impl AsrEngine {
             Ok(Self { info, inner })
         }
 
-        #[cfg(not(feature = "gpu"))]
+        #[cfg(not(any(feature = "gpu", feature = "cuda")))]
         {
             let _ = (quant_s, device);
             bail!("lunatic-asr built without any GPU backend; enable `metal`, `vulkan`, `gpu`, or `cuda`")
@@ -410,6 +416,10 @@ impl AsrEngine {
             }
             #[cfg(feature = "cuda")]
             BackendEngine::NemotronCuda(e) => e.transcribe(pcm_16k_mono, lang),
+            #[cfg(feature = "cuda")]
+            BackendEngine::WhisperCuda(e) => {
+                e.transcribe(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens)
+            }
             #[cfg(feature = "gpu")]
             BackendEngine::Cohere(e, gpu) => {
                 e.transcribe(gpu, pcm_16k_mono, lang, &opts.mode, opts.punctuation, opts.max_tokens)
