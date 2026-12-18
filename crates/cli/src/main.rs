@@ -93,6 +93,75 @@ fn main() -> Result<()> {
         }
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
+            if model.is_dir() {
+                #[cfg(feature = "cuda")]
+                if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
+                    let cfg = cuda::nemochonk_config::NemoChonkConfig::from_dir(model)?;
+                    let ctx = flag("--ctx", 131_072) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
+                    if let Ok(dev) = cuda::runtime::Device::get(0) {
+                        if let Ok(total) = dev.total_mem() {
+                            let gib = total as f64 / (1u64 << 30) as f64;
+                            if gib > 1.0 {
+                                heap_gib = gib;
+                            }
+                        }
+                    }
+                    // Weights footprint after BF16+qscale -> MXFP8 conversion (~57.2 GiB on 95B)
+                    let st = cuda::safetensors::Safetensors::open_dir(model)?;
+                    let _ = st;
+                    let weights_bytes: usize = {
+                        let emb = cfg.vocab_size * cfg.dim * 4; // tok_embeddings + output (BF16)
+                        let moe_blocks = cfg.blocks.iter().filter(|b| b.ffn == cuda::nemochonk_config::NemoFfnKind::LatentMoE).count()
+                            + usize::from(cfg.mtp_n_layers > 0 && cfg.mtp_is_moe);
+                        let moe_per = cfg.moe_num_experts
+                            * (cfg.moe_expert_hidden_dim * (cfg.moe_latent_dim / 2 + cfg.moe_latent_dim / 32)
+                                + cfg.moe_latent_dim * (cfg.moe_expert_hidden_dim / 2 + cfg.moe_expert_hidden_dim / 32))
+                            + (cfg.moe_num_experts + 2 * cfg.moe_latent_dim) * cfg.dim * 2
+                            + 2 * cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts * (cfg.dim + cfg.dim / 32);
+                        let gdp_per = (cfg.gdp_conv_dim() + cfg.gdp_o_dim() + cfg.gdp_v_heads * 4) * cfg.dim * 2
+                            + cfg.dim * cfg.gdp_o_dim() * 2;
+                        let dsa_per = ((cfg.n_heads + 2) * cfg.head_dim + cfg.n_heads * cfg.head_dim
+                            + cfg.dsa_n_heads * cfg.dsa_head_dim)
+                            * (cfg.dim + cfg.dim / 32)
+                            + (cfg.dsa_head_dim + cfg.dsa_n_heads) * cfg.dim * 2;
+                        emb + moe_blocks * moe_per + cfg.num_gdp_blocks() * gdp_per + (cfg.num_dsa_blocks() + cfg.mtp_n_layers) * dsa_per
+                    };
+                    let kv_bytes = ctx * slots * (cfg.num_dsa_blocks() * (528 + 132)
+                        + cfg.mtp_n_layers * ((if cfg.mtp_fp8_kv_cache { 528 } else { 2 * cfg.head_dim * 2 }) + 132));
+                    let state_bytes = slots * cfg.num_gdp_blocks()
+                        * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4 * 4
+                            + cfg.gdp_conv_dim() * 3 * 2 * 4);
+                    let fixed_bytes = 768usize << 20;
+                    let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
+                    let total_gib = gib(weights_bytes + kv_bytes + state_bytes + fixed_bytes);
+                    println!(
+                        "{}: {} blocks ({} DSA-attention, {} GDP-linear), hidden {}, arch nemochonk (MTP depth {})",
+                        model.display(),
+                        cfg.blocks.len(),
+                        cfg.num_dsa_blocks(),
+                        cfg.num_gdp_blocks(),
+                        cfg.dim,
+                        cfg.mtp_depth,
+                    );
+                    println!(
+                        "\n  ctx {} x {} slot(s) @ TP=1\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
+                        ctx,
+                        slots,
+                        gib(weights_bytes),
+                        gib(kv_bytes),
+                        gib(state_bytes),
+                        gib(fixed_bytes),
+                        total_gib,
+                        heap_gib
+                    );
+                    if total_gib > heap_gib * 0.96 {
+                        println!("  warning: over the soft limit; lower --ctx if load fails");
+                    }
+                    return Ok(());
+                }
+            }
             let g = gguf::Gguf::open(model)?;
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             let hp = lunatic_local::budget::Hparams::from_model(&g)?;

@@ -69,12 +69,13 @@ struct NcGdpConvArgs {
     const bf16_t* conv_w;
     bf16_t* conv_state;
     bf16_t* qkv_out;
+    bf16_t* conv_ckpts;
     int32_t num_tokens;
     int32_t conv_dim;
     int32_t proj_stride;
     int32_t _pad;
 };
-static_assert(sizeof(NcGdpConvArgs) == 48, "NcGdpConvArgs layout");
+static_assert(sizeof(NcGdpConvArgs) == 56, "NcGdpConvArgs layout");
 
 struct NcGdpRecurArgs {
     const bf16_t* qkv_conv;
@@ -84,11 +85,11 @@ struct NcGdpRecurArgs {
     const bf16_t* o_norm_w;
     float* gdp_state;
     bf16_t* out;
+    float* state_ckpts;
     int32_t num_tokens;
     int32_t n_heads;
     int32_t proj_stride;
     float eps;
-    int32_t _pad;
 };
 static_assert(sizeof(NcGdpRecurArgs) == 80, "NcGdpRecurArgs layout");
 
@@ -600,6 +601,12 @@ extern "C" __global__ void nc_gdp_causal_conv1d(NcGdpConvArgs a) {
         h0 = h1;
         h1 = h2;
         h2 = x;
+        if (a.conv_ckpts && t + 1 < a.num_tokens) {
+            bf16_t* ck = a.conv_ckpts + ((int64_t)t * a.conv_dim + c) * 3;
+            ck[0] = lf_f32_to_bf16(h0);
+            ck[1] = lf_f32_to_bf16(h1);
+            ck[2] = lf_f32_to_bf16(h2);
+        }
     }
 
     st[0] = lf_f32_to_bf16(h0);
@@ -701,6 +708,13 @@ extern "C" __global__ void __launch_bounds__(128, 2) nc_gdp_h3_recur(NcGdpRecurA
         float o_rstd = rsqrtf(g_sq2 * (1.0f / 128.0f) + a.eps);
         if (parity == 0) {
             a.out[(int64_t)t * o_dim + h * V + vi] = lf_f32_to_bf16(o_gated * o_rstd * o_nw);
+        }
+        if (a.state_ckpts && t + 1 < a.num_tokens) {
+            float* ck = a.state_ckpts + ((int64_t)t * H + h) * (64 * 128);
+#pragma unroll
+            for (int j = 0; j < 64; ++j) {
+                ck[j * 128 + tid] = s[j];
+            }
         }
         __syncthreads();
     }

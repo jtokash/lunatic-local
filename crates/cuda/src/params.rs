@@ -1947,28 +1947,29 @@ pub struct NcGdpConvArgs {
     pub conv_w: DPtr,     // const bf16* [conv_dim, 4]
     pub conv_state: DPtr, // bf16* [conv_dim, 3] (rolling causal history)
     pub qkv_out: DPtr,    // bf16* [num_tokens, conv_dim]
+    pub conv_ckpts: DPtr, // optional bf16* [num_tokens - 1, conv_dim, 3] (0 to skip)
     pub num_tokens: i32,
     pub conv_dim: i32,
     pub proj_stride: i32,
     pub _pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<NcGdpConvArgs>() == 48);
+const _: () = assert!(std::mem::size_of::<NcGdpConvArgs>() == 56);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NcGdpRecurArgs {
-    pub qkv_conv: DPtr,  // const bf16* [num_tokens, conv_dim]
-    pub proj_all: DPtr,  // const bf16* [num_tokens, proj_stride] (cols conv_dim.. hold gate|decay|beta)
-    pub a_log: DPtr,     // const bf16* [n_heads]
-    pub dt_bias: DPtr,   // const bf16* [n_heads]
-    pub o_norm_w: DPtr,  // const bf16* [n_heads * 64]
-    pub gdp_state: DPtr, // f32* [n_heads, 64, 128] (coalesced interleaved layout)
-    pub out: DPtr,       // bf16* [num_tokens, n_heads * 64]
+    pub qkv_conv: DPtr,    // const bf16* [num_tokens, conv_dim]
+    pub proj_all: DPtr,    // const bf16* [num_tokens, proj_stride] (cols conv_dim.. hold gate|decay|beta)
+    pub a_log: DPtr,       // const bf16* [n_heads]
+    pub dt_bias: DPtr,     // const bf16* [n_heads]
+    pub o_norm_w: DPtr,    // const bf16* [n_heads * 64]
+    pub gdp_state: DPtr,   // f32* [n_heads, 64, 128] (coalesced interleaved layout)
+    pub out: DPtr,         // bf16* [num_tokens, n_heads * 64]
+    pub state_ckpts: DPtr, // optional f32* [num_tokens - 1, n_heads, 64, 128] (0 to skip)
     pub num_tokens: i32,
     pub n_heads: i32,
     pub proj_stride: i32,
     pub eps: f32,
-    pub _pad: i32,
 }
 const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 80);
 

@@ -45,6 +45,7 @@ pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
     Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
+    NemoChonk(Box<cuda::NemoChonkCuda>),
 }
 
 #[cfg(feature = "cuda")]
@@ -54,6 +55,7 @@ impl CudaGraph {
             Self::Engine(r) => r.reset(),
             Self::Qwen4Hf(r) => r.reset(),
             Self::Qwen4HfTp2(r) => r.reset(),
+            Self::NemoChonk(r) => r.reset(),
         }
     }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
@@ -61,6 +63,7 @@ impl CudaGraph {
             Self::Engine(r) => r.reset_seq_slot(slot),
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
             Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
+            Self::NemoChonk(r) => r.reset_seq_slot(slot),
         }
     }
     pub fn has_draft(&self) -> bool {
@@ -68,6 +71,7 @@ impl CudaGraph {
             Self::Engine(r) => r.has_mtp(),
             Self::Qwen4Hf(r) => r.has_draft(),
             Self::Qwen4HfTp2(r) => r.has_draft(),
+            Self::NemoChonk(r) => r.has_draft(),
         }
     }
     pub fn kv_fp8(&self) -> bool {
@@ -75,6 +79,7 @@ impl CudaGraph {
             Self::Engine(r) => r.kv_fp8(),
             Self::Qwen4Hf(r) => r.kv_fp8(),
             Self::Qwen4HfTp2(r) => r.kv_fp8(),
+            Self::NemoChonk(r) => r.kv_fp8(),
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -91,24 +96,31 @@ impl CudaGraph {
                 if r.has_draft() { "dflash2" } else { "plain" },
                 if r.kv_fp8() { "fp8" } else { "bf16" }
             ),
+            Self::NemoChonk(r) => format!(
+                "cuda nemochonk ({}) {}, kv={}",
+                r.device_name(),
+                if r.has_draft() { "mtp-d3" } else { "plain" },
+                if r.kv_fp8() { "fp8_ds_mla" } else { "bf16" }
+            ),
         }
     }
     pub fn is_inkling(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_inkling(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => false,
         }
     }
     pub fn is_qwen4(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_qwen4(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
+            Self::NemoChonk(_) => false,
         }
     }
     pub fn is_flint(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_flint(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => false,
         }
     }
     pub fn num_slots(&self) -> usize {
@@ -116,6 +128,7 @@ impl CudaGraph {
             Self::Engine(r) => r.num_slots(),
             Self::Qwen4Hf(r) => r.num_slots(),
             Self::Qwen4HfTp2(r) => r.num_slots(),
+            Self::NemoChonk(r) => r.num_slots(),
         }
     }
     pub fn slot_ctx_cap(&self) -> usize {
@@ -123,6 +136,7 @@ impl CudaGraph {
             Self::Engine(r) => r.slot_ctx_cap(),
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
             Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
+            Self::NemoChonk(r) => r.slot_ctx_cap(),
         }
     }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
@@ -130,6 +144,7 @@ impl CudaGraph {
             Self::Engine(r) => r.prime_prefix(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
             Self::Qwen4HfTp2(_) => Ok(0),
+            Self::NemoChonk(r) => r.prime_prefix(prefix),
         }
     }
     pub fn last_prefix_hit(&self) -> usize {
@@ -137,6 +152,7 @@ impl CudaGraph {
             Self::Engine(r) => r.last_prefix_hit(),
             Self::Qwen4Hf(r) => r.last_prefix_hit(),
             Self::Qwen4HfTp2(_) => 0,
+            Self::NemoChonk(r) => r.last_prefix_hit(),
         }
     }
     pub fn chat_stream(
@@ -167,6 +183,7 @@ impl CudaGraph {
                 r.reset()?;
                 r.generate_stream(ids, max_new, sample, sink)
             }
+            Self::NemoChonk(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
         }
     }
     pub fn generate_stream(
@@ -181,6 +198,7 @@ impl CudaGraph {
             Self::Engine(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::Qwen4HfTp2(r) => r.generate_stream(ids, max_new, sample, sink),
+            Self::NemoChonk(r) => r.generate_stream(ids, max_new, sample, sink),
         }
     }
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
@@ -188,6 +206,7 @@ impl CudaGraph {
             Self::Engine(r) => r.eval_logits(ids),
             Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::NemoChonk(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
         }
     }
     pub fn prefill_ragged_slots(
@@ -197,7 +216,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) => bail!("multi-slot prefill_ragged_slots not supported on Qwen4HfTp2"),
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => bail!("multi-slot prefill_ragged_slots not supported on this backend"),
         }
     }
     pub fn step_batched_slots(
@@ -210,12 +229,12 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) => bail!("multi-slot step_batched_slots not supported on Qwen4HfTp2"),
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => bail!("multi-slot step_batched_slots not supported on this backend"),
         }
     }
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => false,
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
         }
     }
@@ -226,7 +245,7 @@ impl CudaGraph {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
         }
     }
@@ -544,6 +563,31 @@ impl Engine {
                 if kv_bf16 {
                     opts.kv_fp8 = false;
                     opts.fp8_prefill_attn_auto = false;
+                }
+                if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
+                    anyhow::ensure!(tp_size <= 1, "NemoChonk CUDA currently runs single-GPU (TP=1), got --tp {tp_size}");
+                    let extra_stops = tok.extra_stops().to_vec();
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
+                        .to_string();
+                    let eff_chunk = chunk.unwrap_or(512);
+                    let runner = cuda::NemoChonkCuda::open_with_device(
+                        model,
+                        ctx_usize,
+                        eff_chunk,
+                        opts,
+                        devices_spec,
+                    )?;
+                    let max_model_len = runner.slot_ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda(CudaGraph::NemoChonk(Box::new(runner))),
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
                 }
                 if cuda::qwen4_config::Qwen4HfConfig::is_qwen4_dir(model) {
                     let extra_stops = tok.extra_stops().to_vec();

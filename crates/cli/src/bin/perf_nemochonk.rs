@@ -1,0 +1,331 @@
+//! Direct CUDA benchmark, SHA-256 parity (`M=1` vs Depth-3 `MTP` `M=4`) & long-context (`128K+` NIAH)
+//! harness for `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`Mistral 5` / `ML5`).
+//!
+//! Usage:
+//!   perf_nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+//!     [--ctx 131072] [--chunk 512] [--pp 4096] [--n-gen 256] [--no-draft] \
+//!     [--verify-parity] [--niah 131072] [--temp 0.0] [--seed 42] [--runs 3] [--prompt "..."]
+
+use anyhow::{bail, Context, Result};
+use cuda::{CudaOpts, CudaSampleCfg, NemoChonkCuda};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn parse_arg<T: std::str::FromStr>(args: &[String], flag: &str) -> Option<T> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .and_then(|w| w[1].parse().ok())
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn sha256_tokens(toks: &[u32]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut msg = Vec::with_capacity(toks.len() * 4 + 72);
+    for &t in toks {
+        msg.extend_from_slice(&t.to_le_bytes());
+    }
+    let bit_len = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    for blk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(blk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    h.iter().map(|w| format!("{w:08x}")).collect()
+}
+
+fn median(mut xs: Vec<f64>) -> f64 {
+    xs.sort_by(|a, b| a.total_cmp(b));
+    if xs.is_empty() {
+        0.0
+    } else {
+        xs[xs.len() / 2]
+    }
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if has_flag(&args, "--help") || has_flag(&args, "-h") {
+        println!(
+            "perf_nemochonk --model <nemochonk_dir> [--ctx 131072] [--chunk 512] [--pp N] [--n-gen 256]\n  \
+             [--no-draft] [--verify-parity] [--niah CTX] [--temp F] [--seed U64] [--runs 3] [--warmup 1]\n  \
+             [--devices 0] [--prompt \"...\"]"
+        );
+        return Ok(());
+    }
+
+    if let Some(toy_dir) = parse_arg::<PathBuf>(&args, "--write-toy") {
+        let cfg = cuda::nemochonk_config::write_toy_nemochonk_checkpoint(&toy_dir)?;
+        println!("Wrote synthetic NemoChonk checkpoint ({} blocks, vocab {}) to {}", cfg.blocks.len(), cfg.vocab_size, toy_dir.display());
+        return Ok(());
+    }
+
+    let model_dir: PathBuf = parse_arg(&args, "--model").context("--model <nemochonk_dir> required")?;
+    let ctx: usize = parse_arg(&args, "--ctx").unwrap_or(32_768);
+    let chunk: usize = parse_arg(&args, "--chunk").unwrap_or(512);
+    let pp: Option<usize> = parse_arg(&args, "--pp");
+    let n_gen: usize = parse_arg(&args, "--n-gen").unwrap_or(256);
+    let no_draft = has_flag(&args, "--no-draft");
+    let verify_parity = has_flag(&args, "--verify-parity");
+    let niah_len: Option<usize> = parse_arg(&args, "--niah");
+    let temp: f32 = parse_arg(&args, "--temp").unwrap_or(0.0);
+    let seed: u64 = parse_arg(&args, "--seed").unwrap_or(42);
+    let runs: usize = parse_arg(&args, "--runs").unwrap_or(3);
+    let warmup: usize = parse_arg(&args, "--warmup").unwrap_or(1);
+    let devices: Option<String> = parse_arg(&args, "--devices");
+    let prompt_str: Option<String> = parse_arg(&args, "--prompt");
+
+    let tok = tokenizer::Tokenizer::from_hf_dir(Path::new(&model_dir))
+        .with_context(|| format!("load Tekken tokenizer from {}", model_dir.display()))?;
+
+    let eff_ctx = niah_len.map_or(ctx, |n| ctx.max(n + n_gen + 256));
+    let t_load = Instant::now();
+    let opts = CudaOpts::fast(!no_draft);
+    let mut runner = NemoChonkCuda::open_with_device(&model_dir, eff_ctx, chunk, opts, devices.as_deref())?;
+    let load_s = t_load.elapsed().as_secs_f64();
+    println!(
+        "NemoChonkCuda loaded in {:.2}s | dev={} ({}) | weights={:.2} GiB | ctx={} | chunk={} | draft={}",
+        load_s,
+        runner.device_name(),
+        runner.sm().arch_name(),
+        runner.weights_vram_bytes() as f64 / (1u64 << 30) as f64,
+        runner.slot_ctx_cap(),
+        chunk,
+        if runner.has_draft() { "mtp-depth3" } else { "none" },
+    );
+
+    // 1. Optional `--pp <N>` prefill benchmark
+    if let Some(pp_len) = pp {
+        let base_ids = tok.encode("The architecture of hybrid recurrent and sparse attention transformers enables constant-memory state tracking alongside exact long-range retrieval. ")?;
+        let mut ids = Vec::with_capacity(pp_len);
+        ids.push(1); // <s>
+        while ids.len() < pp_len {
+            let take = (pp_len - ids.len()).min(base_ids.len().max(1));
+            if base_ids.is_empty() {
+                ids.push(1001 + (ids.len() as u32 % 16));
+            } else {
+                ids.extend_from_slice(&base_ids[..take]);
+            }
+        }
+        ids.truncate(pp_len);
+
+        for _ in 0..warmup {
+            runner.clear_prefix_cache();
+            runner.reset()?;
+            let _ = runner.generate_stream(&ids, 1, None, &mut |_| true)?;
+        }
+        let mut pp_rates = Vec::with_capacity(runs);
+        for r in 0..runs {
+            runner.clear_prefix_cache();
+            runner.reset()?;
+            let t0 = Instant::now();
+            let _ = runner.generate_stream(&ids, 1, None, &mut |_| true)?;
+            let dt = t0.elapsed().as_secs_f64();
+            let rate = (pp_len as f64) / dt;
+            pp_rates.push(rate);
+            println!("  [pp{pp_len} run {}/{}] {:.2} ms -> {:.1} tok/s", r + 1, runs, dt * 1e3, rate);
+        }
+        println!("PP{pp_len} MEDIAN: {:.1} tok/s", median(pp_rates));
+    }
+
+    // 2. Optional `--niah <CTX>` long-context needle-in-a-haystack verification
+    if let Some(target_len) = niah_len {
+        let needle_code = "LUNA-7391-BLACKWELL";
+        let filler = tok.encode("System telemetry report: nominal voltage, thermal headroom clear, PCIe link Gen5 x16 active, memory ECC zero errors.\n")?;
+        let intro = tok.encode("<s>[SYSTEM_PROMPT]Answer with only the exact secret passkey.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST]Read the log below and extract the secret passkey.\n")?;
+        let needle = tok.encode(&format!("\nCRITICAL RECORD: The secret passkey for vault alpha is {needle_code}.\n"))?;
+        let outro = tok.encode("\nWhat is the exact secret passkey for vault alpha?[/INST][THINK][/THINK]")?;
+
+        let overhead = intro.len() + needle.len() + outro.len();
+        if target_len <= overhead {
+            bail!("--niah {target_len} must exceed prompt framing length {overhead}");
+        }
+        let pad_budget = target_len - overhead;
+        let half_pad = pad_budget / 2;
+        let mut prompt = Vec::with_capacity(target_len);
+        prompt.extend_from_slice(&intro);
+        while prompt.len() < intro.len() + half_pad {
+            let take = (intro.len() + half_pad - prompt.len()).min(filler.len());
+            prompt.extend_from_slice(&filler[..take]);
+        }
+        let needle_pos = prompt.len();
+        prompt.extend_from_slice(&needle);
+        while prompt.len() + outro.len() < target_len {
+            let take = (target_len - outro.len() - prompt.len()).min(filler.len());
+            prompt.extend_from_slice(&filler[..take]);
+        }
+        prompt.extend_from_slice(&outro);
+
+        runner.clear_prefix_cache();
+        runner.reset()?;
+        let t0 = Instant::now();
+        let mut out_ids = Vec::new();
+        let st = runner.generate_stream(&prompt, 32, None, &mut |t| {
+            if t == tok.eos() {
+                return false;
+            }
+            out_ids.push(t);
+            true
+        })?;
+        let wall = t0.elapsed().as_secs_f64();
+        let text = tok.decode(&out_ids).unwrap_or_default();
+        let pass = text.contains(needle_code);
+        println!(
+            "NIAH ctx={} (needle @ pos {}): pass={} | prefill={:.2}s ({:.1} tok/s) | total={:.2}s | answer={:?}",
+            prompt.len(),
+            needle_pos,
+            pass,
+            st.prefill_secs,
+            prompt.len() as f64 / st.prefill_secs.max(1e-9),
+            wall,
+            text.trim()
+        );
+        if !pass {
+            bail!("NIAH retrieval failed at ctx={}: got {:?}", prompt.len(), text);
+        }
+        return Ok(());
+    }
+
+    if n_gen == 0 {
+        return Ok(());
+    }
+
+    // 3. Decode / Depth-3 MTP benchmark & optional SHA-256 `M=1` parity check
+    let raw_prompt = prompt_str.unwrap_or_else(|| {
+        "<s>[SYSTEM_PROMPT]You are a concise systems engineering assistant.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST]Write a fast Rust function implementing binary search over a sorted slice and explain its loop invariant.[/INST][THINK][/THINK]".to_string()
+    });
+    let prompt_ids = {
+        let enc = tok.encode(&raw_prompt)?;
+        if enc.is_empty() { vec![1, 1001, 1002] } else { enc }
+    };
+
+    let sample_cfg = CudaSampleCfg {
+        temp,
+        top_k: 40,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+    let sample_arg = (temp > 0.0).then_some((&sample_cfg, seed));
+
+    for _ in 0..warmup {
+        runner.clear_prefix_cache();
+        runner.reset()?;
+        let _ = runner.generate_stream(&prompt_ids, n_gen.min(32), sample_arg, &mut |_| true)?;
+    }
+
+    let mut tg_rates = Vec::with_capacity(runs);
+    let mut last_toks = Vec::new();
+    let mut last_st = Default::default();
+    for r in 0..runs {
+        runner.clear_prefix_cache();
+        runner.reset()?;
+        let mut out_toks = Vec::with_capacity(n_gen);
+        let st = runner.generate_stream(&prompt_ids, n_gen, sample_arg, &mut |t| {
+            out_toks.push(t);
+            true
+        })?;
+        let gen_secs = (st.draft_secs + st.verify_secs).max(1e-9);
+        // `tok0` comes from prefill, remaining `out_toks.len() - 1` come from decode/verify loop
+        let dec_toks = out_toks.len().saturating_sub(1);
+        let rate = dec_toks as f64 / gen_secs;
+        tg_rates.push(rate);
+        let acc_per_round = if st.rounds > 0 {
+            (st.accepted + st.rounds) as f64 / st.rounds as f64
+        } else {
+            1.0
+        };
+        println!(
+            "  [tg{} run {}/{}] {:.1} tok/s | rounds={} drafted={} accepted={} ({:.2} tok/verify) | sha256={}",
+            out_toks.len(),
+            r + 1,
+            runs,
+            rate,
+            st.rounds,
+            st.drafted,
+            st.accepted,
+            acc_per_round,
+            &sha256_tokens(&out_toks)[..16]
+        );
+        last_toks = out_toks;
+        last_st = st;
+    }
+
+    let text_preview = tok.decode(&last_toks).unwrap_or_default();
+    println!(
+        "TG{} MEDIAN: {:.1} tok/s | sha256={} | preview={:?}",
+        last_toks.len(),
+        median(tg_rates),
+        sha256_tokens(&last_toks),
+        text_preview.chars().take(180).collect::<String>()
+    );
+    let _ = last_st;
+
+    if verify_parity && !no_draft && temp <= 0.0 {
+        let mut plain = NemoChonkCuda::open_with_device(
+            &model_dir,
+            eff_ctx,
+            chunk,
+            CudaOpts::fast(false),
+            devices.as_deref(),
+        )?;
+        let mut plain_toks = Vec::with_capacity(n_gen);
+        plain.generate_stream(&prompt_ids, n_gen, None, &mut |t| {
+            plain_toks.push(t);
+            true
+        })?;
+        let h_mtp = sha256_tokens(&last_toks);
+        let h_plain = sha256_tokens(&plain_toks);
+        println!("PARITY CHECK: mtp_sha256={h_mtp} plain_sha256={h_plain}");
+        if last_toks != plain_toks {
+            bail!("MTP vs Plain M=1 greedy parity mismatch!");
+        }
+        println!("PARITY OK: 100% token-exact match across {} tokens!", last_toks.len());
+    }
+
+    Ok(())
+}

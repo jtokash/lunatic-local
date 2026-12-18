@@ -18,6 +18,8 @@ pub mod flint;
 #[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
+pub mod nemochonk_runner;
+#[cfg(feature = "cuda")]
 pub mod nemochonk_weights;
 #[cfg(feature = "cuda")]
 pub mod nemotron_asr;
@@ -50,6 +52,8 @@ pub use cohere_asr::CohereAsrCuda;
 pub use engine::CudaEngine;
 #[cfg(feature = "cuda")]
 pub use flint::{FlintCuda, FlintCudaConfig};
+#[cfg(feature = "cuda")]
+pub use nemochonk_runner::NemoChonkCuda;
 #[cfg(feature = "cuda")]
 pub use nemotron_asr::NemotronAsrCuda;
 #[cfg(feature = "cuda")]

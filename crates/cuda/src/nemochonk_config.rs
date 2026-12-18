@@ -807,25 +807,13 @@ fn cpu_linear_maybe_mxfp8(
         let k32 = in_dim / 32;
         for t in 0..n_tok {
             let xr = &x[t * in_dim..(t + 1) * in_dim];
-            // Dynamic MXFP8 activation quantization matching `QMMA.SF.16832` / `wide_residual.py`
-            let mut x_q = vec![0.0f32; in_dim];
-            for g in 0..k32 {
-                let amax = xr[g * 32..(g + 1) * 32]
-                    .iter()
-                    .fold(0.0f32, |m, v| m.max(v.to_f32().abs()));
-                let (xs, xinv, _) = upward_pow2_scale_f32(amax, 0.0, 448.0);
-                for j in 0..32 {
-                    let q8 = f32_to_e4m3_rtne((xr[g * 32 + j].to_f32() * xinv).clamp(-448.0, 448.0));
-                    x_q[g * 32 + j] = e4m3_to_f32(q8) * xs;
-                }
-            }
             for r in 0..out_dim {
                 let mut acc = 0.0f32;
                 for g in 0..k32 {
                     let ws = ue8m0_to_f32(e8m0[r * k32 + g]);
                     let mut sub = 0.0f32;
                     for j in 0..32 {
-                        sub += e4m3_to_f32(codes[r * in_dim + g * 32 + j]) * x_q[g * 32 + j];
+                        sub += e4m3_to_f32(codes[r * in_dim + g * 32 + j]) * xr[g * 32 + j].to_f32();
                     }
                     acc += sub * ws;
                 }
@@ -1409,7 +1397,7 @@ pub fn cpu_nemochonk_forward_logits(dir: &Path, tokens: &[u32]) -> Result<Vec<f3
 pub fn write_toy_nemochonk_checkpoint(dir: &Path) -> Result<NemoChonkConfig> {
     std::fs::create_dir_all(dir)?;
     let params_json = r#"{
-      "dim": 64,
+      "dim": 128,
       "n_layers": 7,
       "head_dim": 256,
       "hidden_dim": 128,
@@ -1417,7 +1405,7 @@ pub fn write_toy_nemochonk_checkpoint(dir: &Path) -> Result<NemoChonkConfig> {
       "n_kv_heads": 1,
       "rope_theta": 10000.0,
       "norm_eps": 1e-05,
-      "vocab_size": 1024,
+      "vocab_size": 1280,
       "tied_embeddings": false,
       "max_position_embeddings": 4096,
       "nope": "nope",
@@ -1433,9 +1421,9 @@ pub fn write_toy_nemochonk_checkpoint(dir: &Path) -> Result<NemoChonkConfig> {
         "num_experts": 8,
         "num_experts_per_tok": 2,
         "routed_scale": 3.16,
-        "expert_hidden_dim": 64,
+        "expert_hidden_dim": 128,
         "num_shared_experts": 1,
-        "expert_latent_dim": 64,
+        "expert_latent_dim": 128,
         "expert_latent_rms_norm": true,
         "shortcut_moe_pos1": true,
         "use_load_balancing_bias": true
@@ -1477,18 +1465,21 @@ pub fn write_toy_nemochonk_checkpoint(dir: &Path) -> Result<NemoChonkConfig> {
     std::fs::write(dir.join("params.json"), params_json)?;
     let cfg = NemoChonkConfig::from_params_json_str(params_json)?;
 
-    // Minimal Tekken v15 tokenizer (`1000` special slots + `24` BPE ranks = `1024` vocab)
-    let mut vocab = Vec::new();
-    for r in 0..24u8 {
-        let byte_ch = b'a' + r;
-        let b64 = {
-            const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            format!("{}{}==", A[(byte_ch >> 2) as usize] as char, A[((byte_ch & 3) << 4) as usize] as char)
-        };
+    // Byte-complete Tekken v15 tokenizer (`1000` special slots + `256` single-byte BPE ranks + `24` pad = `1280` vocab)
+    let mut vocab = Vec::with_capacity(280);
+    let b64_1 = |byte_ch: u8| -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        format!(
+            "{}{}==",
+            A[(byte_ch >> 2) as usize] as char,
+            A[((byte_ch & 3) << 4) as usize] as char
+        )
+    };
+    for r in 0..=255u8 {
         vocab.push(serde_json::json!({
-            "rank": r,
-            "token_bytes": b64,
-            "token_str": (byte_ch as char).to_string(),
+            "rank": r as usize,
+            "token_bytes": b64_1(r),
+            "token_str": serde_json::Value::Null,
         }));
     }
     let specials = serde_json::json!([
@@ -1513,9 +1504,9 @@ pub fn write_toy_nemochonk_checkpoint(dir: &Path) -> Result<NemoChonkConfig> {
     ]);
     let tekken = serde_json::json!({
         "config": {
-            "pattern": ".",
-            "num_vocab_tokens": 24,
-            "default_vocab_size": 1024,
+            "pattern": "(?s:.)",
+            "num_vocab_tokens": 256,
+            "default_vocab_size": 1280,
             "default_num_special_tokens": 1000,
             "version": "v15"
         },

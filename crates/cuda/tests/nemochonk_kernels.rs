@@ -375,6 +375,7 @@ fn gdp_conv1d_and_h3_recurrence_multi_step_match_cpu() -> Result<()> {
             conv_w: d_cw.ptr(),
             conv_state: d_cstate.ptr(),
             qkv_out: d_qkv_act.ptr(),
+            conv_ckpts: 0,
             num_tokens: len_t as i32,
             conv_dim: conv_dim as i32,
             proj_stride: proj_stride as i32,
@@ -396,11 +397,11 @@ fn gdp_conv1d_and_h3_recurrence_multi_step_match_cpu() -> Result<()> {
             o_norm_w: d_onw.ptr(),
             gdp_state: d_gstate.ptr(),
             out: out_ptr,
+            state_ckpts: 0,
             num_tokens: len_t as i32,
             n_heads: n_heads as i32,
             proj_stride: proj_stride as i32,
             eps: 1e-5,
-            _pad: 0,
         };
         unsafe {
             h.kernels.launch(

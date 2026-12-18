@@ -41,6 +41,11 @@ name = "perf_qwen35"
 path = "src/bin/perf_qwen35.rs"
 
 [[bin]]
+name = "perf_nemochonk"
+path = "src/bin/perf_nemochonk.rs"
+required-features = ["cuda"]
+
+[[bin]]
 name = "cpu_gemv"
 path = "src/bin/cpu_gemv.rs"
 required-features = ["vulkan"]
