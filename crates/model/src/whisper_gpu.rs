@@ -8,7 +8,7 @@
 
 use anyhow::{bail, Result};
 use half::{bf16, f16};
-use kernels::qwen4::{pipe_q4_mm_acc, pipe_q8_m_opt, PcQ4Mm, Q4_MM_F16};
+use kernels::qwen4::{pipe_q4_mm_acc, pipe_q8_m_opt, PcQ4Mm};
 use kernels::whisper::*;
 use std::collections::HashMap;
 use std::path::Path;
@@ -818,6 +818,7 @@ impl WhisperGpu {
                 total_ms,
                 enc_frames: t_enc,
                 n_tokens: out_ids.len(),
+                ..Default::default()
             },
         ))
     }

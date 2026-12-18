@@ -1225,7 +1225,7 @@ impl CohereAsrCuda {
         Ok((
             text,
             out_ids.clone(),
-            CohereTiming { audio_s, mel_ms, enc_ms, dec_ms, total_ms, enc_frames: t_enc, n_tokens: out_ids.len() },
+            CohereTiming { audio_s, mel_ms, enc_ms, dec_ms, total_ms, enc_frames: t_enc, n_tokens: out_ids.len(), ..Default::default() },
         ))
     }
 

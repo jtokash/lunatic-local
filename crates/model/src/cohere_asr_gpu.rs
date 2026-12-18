@@ -1176,6 +1176,7 @@ impl CohereAsrGpu {
                 total_ms,
                 enc_frames: t_enc,
                 n_tokens: out_ids.len(),
+                ..Default::default()
             },
         ))
     }

@@ -64,6 +64,13 @@ impl CohereQuant {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct WordTimestamp {
+    pub word: String,
+    pub start: f64,
+    pub end: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CohereTiming {
     pub audio_s: f64,
@@ -73,6 +80,31 @@ pub struct CohereTiming {
     pub total_ms: f64,
     pub enc_frames: usize,
     pub n_tokens: usize,
+    pub words: Vec<WordTimestamp>,
+    pub timestamps_exact: bool,
+}
+
+/// Character-proportional fallback word timestamps over `[offset_s, offset_s + duration_s]`.
+pub fn estimate_word_timestamps(text: &str, offset_s: f64, duration_s: f64) -> Vec<WordTimestamp> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() || duration_s <= 0.0 {
+        return Vec::new();
+    }
+    let total_chars: usize = words.iter().map(|w| w.chars().count().max(1)).sum();
+    let mut out = Vec::with_capacity(words.len());
+    let mut acc = 0usize;
+    for w in words {
+        let len = w.chars().count().max(1);
+        let start = offset_s + duration_s * (acc as f64 / total_chars as f64);
+        acc += len;
+        let end = offset_s + duration_s * (acc as f64 / total_chars as f64);
+        out.push(WordTimestamp {
+            word: w.to_string(),
+            start: (start * 100.0).round() / 100.0,
+            end: (end * 100.0).round() / 100.0,
+        });
+    }
+    out
 }
 
 impl CohereTiming {

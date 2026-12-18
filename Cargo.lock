@@ -505,6 +505,7 @@ dependencies = [
  "kernels",
  "model",
  "quant",
+ "serde_json",
  "serve",
  "sidecar",
  "tempfile",

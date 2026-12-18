@@ -2,6 +2,8 @@
 
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub mod asr;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+pub mod asr_http;
 pub mod budget;
 
 pub fn version_string() -> String {
@@ -14,6 +16,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--version",
     "-V",
     "--no-draft",
+    "--stdin-jsonl",
     "--no-mmproj",
     "--bf16",
     "--kv-bf16",
