@@ -74,8 +74,8 @@ pub fn render_help(topic: HelpTopic) -> String {
     match topic {
         HelpTopic::Overview => format!(
             "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
-Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86 (Linux)
-Architectures: qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
+Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86/sm_121a (Linux)
+Architectures: nemochonk (Mistral 5 Nano), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
 
 USAGE:
   lunatic-local <COMMAND> [OPTIONS]
@@ -84,7 +84,7 @@ COMMANDS:
   probe [OPTIONS]                 Detect this machine's hardware & list runnable models/quantizations (LLM & ASR)
   catalog [OPTIONS]               List all supported hardware targets, models (LLM & ASR) & quantizations
   serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic & SystemOne APIs)
-  info <model.gguf>               Inspect model architecture & estimate GPU memory budget before loading
+  info <model.gguf | ckpt_dir>    Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
   transcribe <model_dir> <wav>    Speech to text with Cohere, Nemotron or Whisper
@@ -143,6 +143,9 @@ EXAMPLES:
 
   # Serve with reasoning disabled by default for low-latency direct replies
   lunatic-local serve Qwen3.5-4B-IQ4_XS.gguf --port 8080 --ctx 8192 --reasoning-effort none
+
+  # Serve NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) on NVIDIA RTX PRO 6000 (96 GB, up to 1M ctx)
+  lunatic-local serve /path/to/NemoChonk-Nano-95B-A7B-Preview --port 8080 --ctx 131072
 
   # Serve Inkling-2-Mini on NVIDIA CUDA (1x RTX 5090/3090 or 2x RTX 3090 PCIe TP=2)
   lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
@@ -241,13 +244,13 @@ ENDPOINTS:
             "{ver} — `info` command
 
 USAGE:
-  lunatic-local info <model.gguf> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2>]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx <TOKENS>] [--slots <N>] [--tp <1|2>]
 
 DESCRIPTION:
-  Reads GGUF metadata without loading full weights onto the GPU, prints layer composition
-  (full-attention vs linear/GDN blocks, hidden size, architecture), and estimates per-GPU
-  memory footprint (weights + KV cache + recurrent state + fixed scratch) against detected
-  GPU memory.
+  Reads GGUF or Mistral 5 (`NemoChonk`) consolidated metadata without loading full weights onto
+  the GPU, prints layer composition (full/sparse-attention vs linear/GDN/GDP blocks, hidden size,
+  architecture), and estimates per-GPU memory footprint (weights + KV cache + recurrent state +
+  fixed scratch) against detected GPU memory.
 
 OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]

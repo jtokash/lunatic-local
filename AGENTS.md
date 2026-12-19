@@ -14,6 +14,7 @@ A `lunatic-local` release archive contains:
 | `lunatic-local transcribe` / `serve <asr_dir>` | Speech CLI, JSONL worker or persistent HTTP server using a local Hugging Face checkpoint directory. |
 | `perf_graph` *(macOS)* | Direct Metal 4 benchmark & speculative decoding runner (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree). |
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
+| `perf_nemochonk` *(CUDA)* | Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) CUDA `sm_120a` benchmark, depth-3 MTP parity, `16K–128K` multi-turn agentic cache & `128K–1M` active-context / NIAH harness. |
 | `perf_nemotron` | Nemotron 3 / 3.5 Hybrid (`nemotron_h`, `nemotron_h_moe`) benchmark, CPU parity, MTP equivalence & perplexity harness. |
 | `AGENTS.md` | This agent operational guide and exact HTTP/CLI schema reference. |
 | `README.md` | Architecture overview and hardware benchmark tables. |
@@ -64,10 +65,11 @@ Before selecting or downloading a model on an unfamiliar machine, run `probe` to
 ./lunatic-local probe --type asr    # speech only; --ctx and --slots are LLM settings
 ```
 
-### Step 2: Check Exact GGUF Memory Budget Before Loading (`lunatic-local info`)
-Always run `info` before `serve` on an unfamiliar machine or context size to confirm `total GiB` fits within `GPU heap GiB`:
+### Step 2: Check Exact Memory Budget Before Loading (`lunatic-local info`)
+Always run `info` before `serve` on an unfamiliar machine or context size to confirm `total GiB` fits within `GPU heap GiB` (supports `.gguf` files as well as Mistral 5 `NemoChonk` consolidated directories on CUDA):
 ```bash
 ./lunatic-local info /path/to/model.gguf --ctx 8192 --slots 1
+./lunatic-local info /path/to/NemoChonk-Nano-95B-A7B-Preview --ctx 131072 --slots 1
 ```
 - If `total` approaches or exceeds `GPU heap` (or unified memory working set on macOS), lower `--ctx` (e.g. `--ctx 4096`), reduce `--slots`, use a smaller quantization (`IQ4_XS` / `Q4_K_M` / `UD-IQ3_XXS`), or shard across 2 CUDA GPUs (`--tp 2 --devices 0,1`).
 - **Qwen4 / Swift-Qwen4 Standalone Engram & N-Gram PLE Tables (`qwen4exp`):** `Swift-Qwen4-35B-A3B` (`GSQ-RCO`, `ukisai`, `IsValorum`, `bartowski`) ships `per_layer_token_embd.weight` outside the trunk shards as a standalone `engram/*.{gguf,gguf_file}` or `ngram/*.{gguf,gguf_file}`. `lunatic-local` auto-discovers it from `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (preferring compact `IQ4_NL`/`Q5_1`/`Q8_0` over 41 GiB `BF16` and paging via zero-copy `mmap` with `0 GiB` GPU VRAM on macOS), or you can pass `--ple /path/to/engram.gguf_file` explicitly. External `*mtp*.gguf` heads (e.g. `Strata_mtp-*.gguf`) and `dflash-Qwen4-*.gguf` drafters in `./` or `./MTP/` are also auto-discovered.
@@ -341,6 +343,12 @@ Refactor the function below...<|im_end|>
 
 " \
   --n-gen 128
+
+# 4. Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`) on NVIDIA RTX PRO 6000 (96 GB, sm_120a):
+#    pp4096 + tg256 SHA-256 M=1 parity, 16K..128K multi-turn agentic sweep, 256K NIAH & 128K..1M active-context sweep
+./perf_nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview --ctx 32768 --chunk 2048 --pp 4096 --n-gen 256 --verify-parity
+./perf_nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview --ctx 135168 --chunk 2048 --n-gen 128 --agentic-bench 16384,32768,65536,131072
+./perf_nemochonk --model /path/to/NemoChonk-Nano-95B-A7B-Preview --chunk 2048 --n-gen 128 --maxctx-bench 131072,262144,524288,1048576
 ```
 
 ---

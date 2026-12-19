@@ -92,8 +92,9 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if has_flag(&args, "--help") || has_flag(&args, "-h") {
         println!(
-            "perf_nemochonk --model <nemochonk_dir> [--ctx 131072] [--chunk 512] [--pp N] [--n-gen 256]\n  \
-             [--no-draft] [--verify-parity] [--niah CTX] [--temp F] [--seed U64] [--runs 3] [--warmup 1]\n  \
+            "perf_nemochonk --model <nemochonk_dir> [--ctx 131072] [--chunk 2048] [--pp N] [--n-gen 256]\n  \
+             [--no-draft] [--n-draft 1..3] [--verify-parity] [--niah CTX] [--agentic-bench L1,L2,...]\n  \
+             [--maxctx-bench 131072,262144,524288,1048576] [--temp F] [--seed U64] [--runs 3] [--warmup 1]\n  \
              [--devices 0] [--prompt \"...\"]"
         );
         return Ok(());

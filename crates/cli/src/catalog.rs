@@ -180,12 +180,12 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
     },
     HardwareTarget {
         id: "nvidia-blackwell",
-        name: "NVIDIA Blackwell dGPU (RTX 5090 / RTX 5060 Ti · sm_120a)",
+        name: "NVIDIA Blackwell dGPU (RTX PRO 6000 / RTX 5090 / RTX 5060 Ti · sm_120a)",
         os: "Linux x86_64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
         tp_modes: &[1, 2],
-        summary: "Native FP4/FP8 MMA, CUDA Graphs, zero-NCCL PCIe TP=1|2, multi-slot batching",
+        summary: "Native FP4/FP8 MMA, CUDA Graphs, zero-NCCL PCIe TP=1|2, multi-slot batching, up to 1M ctx on 96 GB RTX PRO 6000",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -798,6 +798,28 @@ pub const MODELS: &[ModelSpec] = &[
             },
         ],
     },
+    ModelSpec {
+        id: "nemochonk-nano-95b-a7b",
+        name: "NemoChonk-Nano-95B-A7B",
+        kind: ModelKind::Llm,
+        arch: "nemochonk",
+        params: "95B MoE (6.7B active)",
+        kv_bytes_per_tok: 5_940.0,
+        state_bytes_per_slot: 30_408_704.0,
+        fixed_gib: 1.50,
+        replicated_weight_frac: 0.06,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Mistral 5 Nano consolidated MXFP4 ShortcutMoE + GDP + DSA + depth-3 MTP + 1M ctx",
+        quants: &[QuantEntry {
+            name: "MXFP4+MXFP8",
+            weights_gib: 51.9,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: BLACKWELL_HW,
+            notes: "native Mistral consolidated-*.safetensors + depth-3 MTP on 96 GB RTX PRO 6000 / 128 GB DGX Spark",
+        }],
+    },
     // ── ASR ─────────────────────────────────────────────────────────────────
     ModelSpec {
         id: "cohere-transcribe-2.0-nano",
@@ -1146,6 +1168,7 @@ mod tests {
         assert!(text.contains("LLM Models:"));
         assert!(text.contains("ASR Models:"));
         assert!(text.contains("Qwen4-35B-A3B"));
+        assert!(text.contains("NemoChonk-Nano-95B-A7B"));
         assert!(text.contains("Nemotron-3.5-Lightning-30B-A3B"));
         assert!(text.contains("Nemotron-3.5-Decision-8B"));
         assert!(text.contains("Cohere Transcribe 2.0"));

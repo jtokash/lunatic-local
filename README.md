@@ -28,9 +28,9 @@ kernels, native speculative decoding, and zero-bloat serving.
   (weight values are never altered; secondary-shard Qwen4 `per_layer_token_embd.weight` stays out of
   `.qsc` and streams via `pread`).
 - **Bandwidth-saturated quantized kernels & hardware matrix prefill across all 23 canonical formats:**
-  - Full decode/verify and hardware matrix prefill coverage across **CUDA** (`sm_120a` + `sm_86`, `TP=1`/`TP=2`),
+  - Full decode/verify and hardware matrix prefill coverage across **CUDA** (`sm_120a` + `sm_86` + `sm_121a`, `TP=1`/`TP=2`),
     **Vulkan CoopMat** (Intel XMX / AMD RDNA 3/3.5 WMMA), and **Apple Silicon Metal 4** across **all model families**
-    (`Qwen4`, `Qwen3.5/3.8` dense, `Qwen3.5/3.6` MoE, `Nemotron 3/3.5` Hybrid `nemotron_h`/`nemotron_h_moe`, `Nemotron-3.5-Decision-8B`, `Flint v1.1`, `Inkling-2-Mini`, `DSpark`, `DFlash`) for
+    (`Mistral 5 Nano` / `NemoChonk-Nano-95B-A7B-Preview` native consolidated `MXFP4` + `MXFP8`, `Qwen4`, `Qwen3.5/3.8` dense, `Qwen3.5/3.6` MoE, `Nemotron 3/3.5` Hybrid `nemotron_h`/`nemotron_h_moe`, `Nemotron-3.5-Decision-8B`, `Flint v1.1`, `Inkling-2-Mini`, `DSpark`, `DFlash`) for
     `BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`,
     `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, and `IQ1_S` (including mixed
     per-tensor/mismatched `gate`/`up`/`down` or unquantized `BF16`/`F16`/`F32` 3D MoE experts and external
@@ -120,6 +120,15 @@ cargo build --release --no-default-features --features cuda --bins
 ### Serve a model
 
 ```bash
+# NVIDIA RTX PRO 6000 (96 GB GDDR7, CUDA sm_120a): loads Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`,
+# 95.2B total / 6.7B active) directly from unconverted consolidated-*.safetensors + params.json + tekken.json in 4.18s:
+# - 238.1 tok/s speculative depth-3 MTP decode (100% SHA-256 M=1 parity), 407.5 tok/s OpenAI "prediction" BurstEdit, 4,930.9 tok/s pp4096
+# - 16K–128K multi-turn agentic prefix-ring + automatic [/THINK] tool-call cache: 47.0–53.1 ms warm append TTFT (up to 632x faster), 212–259 tok/s decode
+# - Full 1M (1,048,576) active context in 60.91 / 94.97 GiB VRAM: 49.5 ms hit TTFT & 167.0 tok/s @ 1M active tokens (219.5 tok/s @ 512K, 256K NIAH PASS)
+# See recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtxpro6000.md & docs/superpowers/specs/2026-12-18-nemochonk-rtxpro6000-benchmarks.md
+./target/release/lunatic-local serve /path/to/NemoChonk-Nano-95B-A7B-Preview --port 8080 --ctx 131072
+./target/release/lunatic-local serve /path/to/NemoChonk-Nano-95B-A7B-Preview --port 8080 --ctx 1048576
+
 # NVIDIA RTX 5090 (CUDA sm_120a): loads Thinking Machines' native safetensors + mtp.safetensors (w<=16 DSpark + SuffixHashTable, zero-cuBLAS, 18.93 GiB / 19,380 MiB VRAM @ 32K default)
 ./target/release/lunatic-local serve /path/to/Inkling-2-Mini --port 8080 --ctx 32768
 

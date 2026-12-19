@@ -32,7 +32,7 @@ fn usage() -> ! {
   lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
-  lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
 
@@ -144,32 +144,36 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    // Weights footprint after BF16+qscale -> MXFP8 conversion (~57.2 GiB on 95B)
+                    // Weights footprint after BF16/qscale -> 1x32 MXFP8 conversion (~51.93 GiB on 95B w/ MTP)
                     let st = cuda::safetensors::Safetensors::open_dir(model)?;
                     let _ = st;
+                    let mxfp8_b = |elems: usize| elems + elems / 32;
                     let weights_bytes: usize = {
-                        let emb = cfg.vocab_size * cfg.dim * 4; // tok_embeddings + output (BF16)
+                        let emb = cfg.vocab_size * cfg.dim * 2 + mxfp8_b(cfg.vocab_size * cfg.dim); // BF16 embed + MXFP8 output
                         let moe_blocks = cfg.blocks.iter().filter(|b| b.ffn == cuda::nemochonk_config::NemoFfnKind::LatentMoE).count()
                             + usize::from(cfg.mtp_n_layers > 0 && cfg.mtp_is_moe);
                         let moe_per = cfg.moe_num_experts
                             * (cfg.moe_expert_hidden_dim * (cfg.moe_latent_dim / 2 + cfg.moe_latent_dim / 32)
                                 + cfg.moe_latent_dim * (cfg.moe_expert_hidden_dim / 2 + cfg.moe_expert_hidden_dim / 32))
-                            + (cfg.moe_num_experts + 2 * cfg.moe_latent_dim) * cfg.dim * 2
-                            + 2 * cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts * (cfg.dim + cfg.dim / 32);
-                        let gdp_per = (cfg.gdp_conv_dim() + cfg.gdp_o_dim() + cfg.gdp_v_heads * 4) * cfg.dim * 2
-                            + cfg.dim * cfg.gdp_o_dim() * 2;
-                        let dsa_per = ((cfg.n_heads + 2) * cfg.head_dim + cfg.n_heads * cfg.head_dim
+                            + (cfg.moe_num_experts + cfg.moe_latent_dim) * cfg.dim * 2
+                            + mxfp8_b(cfg.moe_latent_dim * cfg.dim)
+                            + 2 * mxfp8_b(cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts * cfg.dim);
+                        let gdp_per = mxfp8_b((cfg.gdp_conv_dim() + cfg.gdp_o_dim() + cfg.gdp_v_heads * 4) * cfg.dim)
+                            + mxfp8_b(cfg.dim * cfg.gdp_o_dim());
+                        let dsa_per = mxfp8_b(((cfg.n_heads + 2) * cfg.head_dim + cfg.n_heads * cfg.head_dim
                             + cfg.dsa_n_heads * cfg.dsa_head_dim)
-                            * (cfg.dim + cfg.dim / 32)
+                            * cfg.dim)
                             + (cfg.dsa_head_dim + cfg.dsa_n_heads) * cfg.dim * 2;
                         emb + moe_blocks * moe_per + cfg.num_gdp_blocks() * gdp_per + (cfg.num_dsa_blocks() + cfg.mtp_n_layers) * dsa_per
                     };
                     let kv_bytes = ctx * slots * (cfg.num_dsa_blocks() * (528 + 132)
                         + cfg.mtp_n_layers * ((if cfg.mtp_fp8_kv_cache { 528 } else { 2 * cfg.head_dim * 2 }) + 132));
                     let state_bytes = slots * cfg.num_gdp_blocks()
-                        * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4 * 4
-                            + cfg.gdp_conv_dim() * 3 * 2 * 4);
-                    let fixed_bytes = 768usize << 20;
+                        * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
+                            + cfg.gdp_conv_dim() * 3 * 2);
+                    let ring_bytes = 16 * state_bytes;
+                    let score_strip_bytes = 128 * ctx * 2;
+                    let fixed_bytes = (640usize << 20) + ring_bytes + score_strip_bytes;
                     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
                     let total_gib = gib(weights_bytes + kv_bytes + state_bytes + fixed_bytes);
                     println!(
