@@ -4,9 +4,19 @@
 use cuda::params::AsrOpArgs;
 use cuda::runtime::{Context, Device, DeviceBuffer, Kernels, LaunchConfig, Stream};
 
-fn test_device() -> Device {
+fn test_device() -> Option<Device> {
     let ord = std::env::var("LUNATIC_CUDA_DEVICE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    Device::get(ord).expect("cuda device")
+    Device::get(ord).ok()
+}
+
+#[test]
+fn vit_ops_cubin_is_embedded_for_each_build_target() {
+    assert!(!cuda::CUBIN_TABLES.is_empty(), "expected at least one embedded CUDA architecture");
+    for &(sm, cubins) in cuda::CUBIN_TABLES {
+        let found = cubins.iter().find(|&&(name, _)| name == "vit_ops");
+        assert!(found.is_some(), "vit_ops cubin missing for {sm:?}");
+        assert!(found.unwrap().1.len() > 1024, "vit_ops cubin unexpectedly tiny for {sm:?}");
+    }
 }
 
 fn alloc_buf(keep: &mut Vec<DeviceBuffer>, ctx: &Context, bytes: usize) -> usize {
@@ -62,7 +72,10 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn vit_gemm_hmma_128x128_and_fused_epilogue_match_cpu() {
-    let dev = test_device();
+    let Some(dev) = test_device() else {
+        eprintln!("skipping GPU test: no CUDA device");
+        return;
+    };
     let sm = dev.sm().unwrap();
     let ctx = Context::primary(&dev).unwrap();
     let stream = Stream::new(&ctx, 0).unwrap();
@@ -153,7 +166,10 @@ unsafe extern "C" {
 
 #[test]
 fn vit_fa_hmma_d64_and_d72_match_cpu() {
-    let dev = test_device();
+    let Some(dev) = test_device() else {
+        eprintln!("skipping GPU test: no CUDA device");
+        return;
+    };
     let sm = dev.sm().unwrap();
     let ctx = Context::primary(&dev).unwrap();
     let stream = Stream::new(&ctx, 0).unwrap();
@@ -257,7 +273,10 @@ fn vit_fa_hmma_d64_and_d72_match_cpu() {
 
 #[test]
 fn vit_rope_qkv_and_merge_match_cpu() {
-    let dev = test_device();
+    let Some(dev) = test_device() else {
+        eprintln!("skipping GPU test: no CUDA device");
+        return;
+    };
     let sm = dev.sm().unwrap();
     let ctx = Context::primary(&dev).unwrap();
     let stream = Stream::new(&ctx, 0).unwrap();
@@ -440,7 +459,10 @@ fn vit_rope_qkv_and_merge_match_cpu() {
 #[test]
 fn q4_qsa_prep_3d_imrope_matches_cpu() {
     use cuda::params::Q4QsaArgs;
-    let dev = test_device();
+    let Some(dev) = test_device() else {
+        eprintln!("skipping GPU test: no CUDA device");
+        return;
+    };
     let sm = dev.sm().unwrap();
     let ctx = Context::primary(&dev).unwrap();
     let stream = Stream::new(&ctx, 0).unwrap();
@@ -534,7 +556,10 @@ fn q4_qsa_prep_3d_imrope_matches_cpu() {
 
 #[test]
 fn vit_rgb8_pack_and_interp_pos_match_cpu() {
-    let dev = test_device();
+    let Some(dev) = test_device() else {
+        eprintln!("skipping GPU test: no CUDA device");
+        return;
+    };
     let sm = dev.sm().unwrap();
     let ctx = Context::primary(&dev).unwrap();
     let stream = Stream::new(&ctx, 0).unwrap();
