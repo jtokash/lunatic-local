@@ -218,6 +218,9 @@ OPTIONS:
   --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
                                   DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
+  Muse Glimmer 1.5                Native Metal IQ2–4, K-quants, Q4/5/8, F16/BF16/F32; one text slot, FP16 KV
+                                  Opt-in --draft <DFlash-2 GGUF>, greedy only; adaptive by default
+                                  --n-draft 1..15 fixes the proposal limit and disables suffix bursts
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
   --chunk <TOKENS>                Prefill chunk size override

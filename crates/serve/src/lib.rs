@@ -234,6 +234,7 @@ impl CudaGraph {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelDialect {
     Qwen,
+    Glimmer,
     Flint,
     Inkling,
     NemotronDecision,
@@ -264,6 +265,8 @@ pub enum ModelGraph {
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Flint(model::flint_gpu::FlintGpu),
     NemotronH(Box<model::nemotron_h_gpu::NemotronHGpu>, bool),
+    #[cfg(target_os = "macos")]
+    Glimmer(Box<model::glimmer::Glimmer>),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
     NemotronDecision {
         engine: Box<model::nemotron_decision_gpu::NemotronDecisionGpu>,
@@ -279,7 +282,7 @@ pub enum Backend {
         graph: ModelGraph,
         vision: Option<Mutex<VisionSlot>>,
         gpu: vk::Gpu,
-        sc: sidecar::Sidecar,
+        sc: Option<sidecar::Sidecar>,
         g: gguf::Gguf,
     },
     #[cfg(feature = "cuda")]
@@ -753,6 +756,20 @@ impl Engine {
         #[cfg(feature = "vulkan")]
         {
             let g = gguf::Gguf::open(model)?;
+            if g.meta.get_str("general.architecture") == Some("muse-glimmer") {
+                #[cfg(not(target_os = "macos"))]
+                bail!("Muse Glimmer requires Apple Silicon Metal");
+                #[cfg(target_os = "macos")]
+                {
+                    anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native Glimmer is single-GPU text only");
+                    let (gpu,glimmer) = model::glimmer::Glimmer::open(&g, ctx, draft_path, n_draft)?;
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let extra_stops = ["<|eot|>", "<|eom|>"].iter().filter_map(|s| tok.special_id(s)).collect();
+                    let graph = ModelGraph::Glimmer(Box::new(glimmer));
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    return Ok(Self { backend: Backend::Vulkan { graph, vision: None, gpu, sc: None, g }, tok, model_name, max_model_len: ctx, extra_stops });
+                }
+            }
             let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
             let gpu = vk::Gpu::new()?;
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
@@ -968,6 +985,8 @@ impl Engine {
                     ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::Glimmer(_) => 0,
                 };
                 if cfg!(target_os = "macos") {
                     // Lazy UMA vision residency: validate header & `proj_dim` now (<1 ms, 0 MB GPU wired memory),
@@ -1047,7 +1066,7 @@ impl Engine {
             };
             let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
             return Ok(Self {
-                backend: Backend::Vulkan { g, sc, gpu, graph, vision },
+                backend: Backend::Vulkan { g, sc: Some(sc), gpu, graph, vision },
                 tok,
                 model_name,
                 max_model_len: ctx,
@@ -1133,6 +1152,8 @@ impl Engine {
                 ModelGraph::Qwen4(q4, nd) => (q4.dflash2.is_some() || q4.has_mtp) && *nd > 0,
                 ModelGraph::Flint(_) | ModelGraph::NemotronDecision { .. } => false,
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Glimmer(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -1202,6 +1223,10 @@ impl Engine {
     }
 
     pub fn model_dialect(&self) -> ModelDialect {
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        if matches!(self.backend, Backend::Vulkan { graph: ModelGraph::Glimmer(_), .. }) {
+            return ModelDialect::Glimmer;
+        }
         if self.is_nemotron_decision() {
             ModelDialect::NemotronDecision
         } else if self.is_inkling() {
@@ -1333,7 +1358,7 @@ impl Engine {
                         text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
                     }
                 }
-                ModelDialect::Flint | ModelDialect::NemotronDecision => {}
+                ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
             }
         }
         let mut out = Vec::with_capacity(text_strs.len());
@@ -1372,6 +1397,8 @@ impl Engine {
                     ModelGraph::Qwen35Metal(qm) => qm.dec.eval_logits_mm(gpu, g, &segs),
                     ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                     ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                     ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                     ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
@@ -1421,6 +1448,8 @@ impl Engine {
                     ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                     ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                     ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
@@ -1445,6 +1474,8 @@ impl Engine {
                 ModelGraph::Qwen35Metal(qm) => qm.prime_prefix(gpu, g, prefix),
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
                 ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g, prefix, dspark.as_mut()),
@@ -1468,6 +1499,8 @@ impl Engine {
                 ModelGraph::Qwen35Metal(qm) => qm.eval_logits(gpu, g, ids),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Glimmer(gl) => gl.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
@@ -1500,6 +1533,8 @@ impl Engine {
                 ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g, prefix, suffixes),
                 ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
+                #[cfg(target_os = "macos")]
+                ModelGraph::Glimmer(_) => {} // sequential fallback below
             }
         }
         let mut out = Vec::with_capacity(suffixes.len());
@@ -1529,7 +1564,9 @@ impl Engine {
         messages: &[(String, String)],
         reasoning_effort: Option<&str>,
     ) -> String {
-        if self.is_inkling() {
+        if self.model_dialect() == ModelDialect::Glimmer {
+            Self::render_chat_glimmer(system, messages)
+        } else if self.is_inkling() {
             Self::render_chat_inkling_effort(system, messages, reasoning_effort)
         } else if self.is_qwen4() {
             qwen4_chat::render_qwen4_simple_string(system, messages, reasoning_effort)
@@ -1553,8 +1590,12 @@ impl Engine {
     }
 
     /// Prompt tokens a request would have to prefill if it ran now (prompt minus the reusable cached prefix).
-    /// Only Metal/Vulkan Qwen4 keeps a queryable prefix cache; elsewhere the whole prompt counts.
+    /// Metal Glimmer and Metal/Vulkan Qwen4 expose their reusable prefix to the scheduler.
     pub fn uncached_tokens(&self, ids: &[u32]) -> usize {
+        #[cfg(all(feature = "vulkan", target_os = "macos"))]
+        if let Backend::Vulkan { graph: ModelGraph::Glimmer(gl), .. } = &self.backend {
+            return ids.len() - gl.reusable_prefix_len(ids);
+        }
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, nd), .. } = &self.backend {
             let use_mtp = q4.dflash2.is_none() && q4.has_mtp && *nd > 0 && q4.batch_m >= 2;
@@ -1664,7 +1705,7 @@ impl Engine {
                             let suffix = &ids[prefix..];
                             let _ = q4.generate_stream_spec(
                                 gpu,
-                                Some(sc),
+                                sc.as_ref(),
                                 suffix,
                                 max_new,
                                 *nd,
@@ -1673,6 +1714,10 @@ impl Engine {
                                 eff_views,
                                 &mut s,
                             )?;
+                        }
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::Glimmer(gl) => {
+                            cached = gl.generate_with_views(gpu, ids, max_new, sample, prediction_tokens, shadow_views, &mut s)?;
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
@@ -1793,6 +1838,29 @@ impl Engine {
             s.push_str("<think>\n");
         }
         s
+    }
+
+    /// Direct-answer text subset of the Glimmer recipient protocol. Supply BOS
+    /// explicitly (the inkling2 tokenizer never prepends one automatically).
+    pub fn render_chat_glimmer(system: Option<&str>, messages: &[(String, String)]) -> String {
+        let escape = |s: &str| s.replace("<|", "< |");
+        let mut prompt = String::from("<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.");
+        if let Some(text) = system {
+            prompt.push_str("\n\n");
+            prompt.push_str(&escape(text));
+        }
+        prompt.push_str("\n\nReasoning strength: 8.\n\n# Valid recipients: \"user\".<|eot|>");
+        for (role, text) in messages {
+            let role = match role.as_str() {
+                "assistant" => "assistant to=user",
+                "system" => "system",
+                "developer" => "developer",
+                _ => "user",
+            };
+            prompt.push_str(&format!("<|start|>{role}<|message|>{}<|eot|>", escape(text)));
+        }
+        prompt.push_str("<|start|>assistant to=user<|message|>");
+        prompt
     }
 
     pub fn render_chat_flint(system: Option<&str>, messages: &[(String, String)]) -> String {
@@ -1926,6 +1994,14 @@ pub fn dropped_line(unix_ms: u128, agent: &str, prompt: usize) -> String {
 
 fn unix_ms() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+#[test]
+fn glimmer_direct_chat_delimiters() {
+    let prompt = Engine::render_chat_glimmer(Some("Be concise"), &[("user".into(), "literal <|eot|>".into())]);
+    assert!(prompt.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+    assert_eq!(prompt.matches("<|eot|>").count(), 2);
+    assert!(prompt.ends_with("<|start|>user<|message|>literal < |eot|><|eot|><|start|>assistant to=user<|message|>"));
 }
 
 #[cfg(test)]

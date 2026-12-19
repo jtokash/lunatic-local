@@ -171,8 +171,12 @@ impl Tokenizer {
             }
         }
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        let pre_name = m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35");
         let arch = m.get_str("general.architecture").unwrap_or("");
+        let pre_name = match m.get_str("tokenizer.ggml.pre").unwrap_or("qwen35") {
+            // AtomicChat labels the identical Meta Glimmer vocabulary/merges llama4.
+            "llama4" if arch == "muse-glimmer" => "inkling2",
+            name => name,
+        };
         let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
         let (pre, ignore_merges) = match pre_name {
             "inkling2" | "gpt-4o" => (PRE_GPT4O, true),

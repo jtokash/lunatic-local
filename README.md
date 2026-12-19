@@ -217,6 +217,93 @@ cargo build --release --no-default-features --features cuda --bins
   --port 8080 --ctx 32768
 ```
 
+### Muse Glimmer 1.5 30B on Apple Silicon
+
+The experimental **native Metal** decoder reads Meta's [official Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (14.61 GiB) or [AtomicChat's IQ2_XS (8.12 GiB) and Q3_K_M (12.74 GiB) checkpoints](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF) directly. No external inference process, conversion, or `.qsc` copy is required. On a 16 GiB Mac use IQ2_XS: it mixes IQ2_XS projections, Q2_K embeddings and down projections, Q4_K values and a Q5_K head. Heavier checkpoints may page or fail to load. Check `info` against your Metal working set.
+
+**Quantization coverage:** Glimmer reads single-file GGUF matrices in IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_K through Q6_K, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, F16, BF16 and F32. Norm vectors must be F32. Names such as IQ2_M and Q4_K_M describe mixtures; the loader chooses a kernel per tensor. This does not change the required DFlash-2 assistant layout.
+
+Only IQ2_XS and Q3_K_M have been run as full 30B targets here. Other profiles in `catalog` and `probe` are memory estimates, not verified checkpoint compatibility or throughput. The projection tests compare all 20 formats to CPU dequantization. The `--extended` fixture below rotates the 14 additional formats through a reduced-width 52-layer model and compares logits with NumPy.
+
+```bash
+model=models/glimmer/Muse-Glimmer-1.5-30B-IQ2_XS.gguf
+lunatic-local probe --all --ctx 8192
+lunatic-local info "$model" --ctx 8192
+lunatic-local bench "$model" --pp 512 --n-gen 64 --iters 3
+lunatic-local serve "$model" --ctx 8192 --port 8080
+```
+
+This path supports one text slot, direct-answer chat and sequential decision scoring. It uses 64-token prefill chunks, recorded single-token decode, and FP16 KV (39 local 2048-token windows, 13 global layers). It supports opt-in DFlash-2 for greedy generation, but not vision, tools or the full reasoning/recipient protocol. AtomicChat Q3_K_M passed two short greedy chat smoke tests on a 16 GiB M4. The official Q4_K checkpoint is not yet validated.
+
+On a 16 GiB M4, Q3_K_M exceeds the recommended Metal working set. `serve` and `bench` automatically use a separate Metal 3 queue with an 11,392 MiB residency cap at 512 context on this machine. The decoder prioritizes the output head for residency and spreads nonresident layers across four-layer passes. It queues at most two passes at once so Metal can prepare the next pass while the GPU runs the current one. Larger Macs keep Metal 4 when the graph fits. Leave `LUNATIC_METAL4` and `LUNATIC_GPU_WS_MB` unset for automatic selection. Closing memory-heavy apps helps; paging can still dominate, particularly on the first request.
+
+```bash
+model=models/glimmer/Muse-Glimmer-1.5-30B-Q3_K_M.gguf
+./target/release/lunatic-local bench "$model" --pp 64 --n-gen 16 --iters 3
+./target/release/lunatic-local serve "$model" --ctx 512 --slots 1 --port 8080
+```
+
+On the M4 the warmed benchmark above measured 48.65–48.99 prompt tok/s and 6.10–6.31 greedy decode tok/s without a draft model. Median decode improved from 5.03 to 6.16 tok/s versus the previous native implementation. In a 512-context HTTP run, a 64-token greedy reply took 11.32 s instead of 14.44 s with identical text. Repeating a 64-token prompt (63 cached) took 0.17 s to first token. The cache only rewinds when all required local attention keys are still live. These are single-machine observations, not comparisons to Meta's runtime.
+
+#### Experimental Glimmer DFlash-2 (Metal)
+
+Pass Meta's [Q4_K assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf) explicitly. It adds about 1.89 GiB including scratch. Use `temperature: 0` and `reasoning_effort: "none"`. The target verifies proposals in a causal batch; positive-temperature requests use ordinary target sampling. `--no-draft` or `--n-draft 0` skips loading the assistant. The benchmark reports accepted proposals; `LUNATIC_DFLASH_PROFILE=1` logs round timings and proposal sources.
+
+With `--draft` alone, generation starts with ordinary target decoding. Three repeating output blocks (2–12 tokens each, at most one varying position) trigger DFlash at seven proposals. It widens to fifteen after a full match and returns to seven on rejection. Exact suffix matches in the prompt, generated history or OpenAI `prediction` can bypass the assistant and feed the same target verifier directly. Copy blocks start at 16 tokens including the anchor and can grow to 64 after a verified match. `LUNATIC_SUFFIX=0` disables lookup. Set `--n-draft 1..15` explicitly for a fixed assistant limit without lookup. In either mode two assistant rounds with less than one third accepted in aggregate switch off neural drafting for the rest of that request.
+
+```bash
+model=models/glimmer/Muse-Glimmer-1.5-30B-IQ2_XS.gguf
+draft=models/glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
+./target/release/lunatic-local info "$model" --draft "$draft" --ctx 512
+./target/release/lunatic-local bench "$model" --no-draft --pp 64 --n-gen 24 --iters 3
+./target/release/lunatic-local serve "$model" --draft "$draft" --ctx 512 --slots 1
+```
+
+**16 GiB M4:** IQ2_XS and the assistant both fit on Metal 4 at 512 context (11.03 GiB estimated). Without drafting, three warmed `--pp 64 --n-gen 24` trials reached 52.7 prompt tok/s and 9.20–9.22 decode tok/s. The target reads approximately 8.26 GB of non-embedding weights per token, or 76 GB/s at 9.22 tok/s. This is an effective weight rate, not measured DRAM traffic. Leave drafting off for Q3_K_M on this machine: the combined models exceed the Metal working set.
+
+Observed streaming HTTP decode tok/s (intervals after the first visible token, one greedy sample per workload, identical text across modes). Adaptive mode includes both DFlash and verified prompt lookup:
+
+| IQ2_XS workload | Generated tokens | No draft | Adaptive |
+|---|---:|---:|---:|
+| Counting | 64 | 9.22 | 22.88 |
+| Python binary search | 64 | 9.21 | 9.04 |
+| Rainbow explanation | 64 | 9.21 | 9.03 |
+| Copy numbered ticket lines | 128 | 9.12 | 36.56 |
+
+The copy request took 19.28 s without drafting and 8.80 s with drafting including prefill. The assistant stayed idle for binary search and prose. Use `--no-draft` to avoid assistant memory and feature collection overhead entirely. These are workload-specific measurements, not a quality comparison with higher-precision checkpoints.
+
+#### Check Glimmer quality
+
+[AtomicChat's published neutral evaluation](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/blob/main/results.json) reports perplexity 3.746 for IQ2_XS versus 3.132 for Q3_K_M and top-1 agreement with the reference of 81.42% versus 91.64% (16 chunks, 2,048 tokens each). These are publisher measurements, not local accuracy scores.
+
+To check a running local server, run `python3 scripts/glimmer_quality.py /tmp/plain.json` without drafting, restart with `--draft`, then run `python3 scripts/glimmer_quality.py /tmp/adaptive.json --compare /tmp/plain.json`. The 24 short direct-answer prompts score normalized exact matches, including answer format, and separately compare raw replies and finish reasons. This is a small regression set, not a substitute for evaluating your actual tasks.
+
+#### Reproduce Glimmer Metal checks without downloading weights
+
+The optional fixture generator requires Python `gguf` and `numpy`. It writes a reduced-width 52-layer graph with synthetic weights and reference logits, not a chat model. The bandwidth probe measures one 6,656 × 19,968 projection, not generation speed.
+
+```bash
+d=$(mktemp -d)
+python3 scripts/glimmer_reference.py "$d" --extended  # alternatively --iq2, --mixed, or no flag for Q4_K
+GLIMMER_GGUF="$d/fixture.gguf" GLIMMER_REFERENCE="$d/logits.f32" \
+  cargo test --locked --features metal -p model --lib glimmer:: -- \
+    --include-ignored --test-threads=1 --nocapture
+```
+
+#### Head-to-head against muse-inference
+
+Run one server at a time on the **same Mac**. Use the Glimmer 1.5 INT4 target with matched context, sampling and a single client. Keep Meta's optimized Metal kernels enabled. Set `--concurrency 1` on Meta's server and `--slots 1` here. Record the builds and flags, including whether Meta's server uses DFlash. Chat templates differ, so check the prompt counts.
+
+```bash
+# With muse-inference serving on 8000:
+python3 scripts/compare_glimmer.py record /tmp/meta.json --port 8000
+# Stop Meta's server, then launch lunatic-local on 8080:
+python3 scripts/compare_glimmer.py record /tmp/local.json --port 8080
+python3 scripts/compare_glimmer.py compare /tmp/meta.json /tmp/local.json
+```
+
+This measures warmed, single-request end-to-end tokens/s including prefill and HTTP, not pure decode. It reports median paired speedup only for tasks where every pair has identical visible text, finish reason and token counts. `null` means inspect the recorded responses, not a speed win. Repeat in reverse order to check thermal effects. These scripts do not establish model quality or peak hardware throughput.
+
 ### Query the server
 
 #### Chat & Vision (`/v1/chat/completions`, `/v1/messages`)
