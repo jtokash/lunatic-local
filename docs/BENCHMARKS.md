@@ -102,6 +102,25 @@ Observed streaming HTTP decode tok/s (intervals after the first visible token, o
 
 The copy request took 19.28 s without drafting and 8.80 s with drafting including prefill. The assistant stayed idle for binary search and prose. Use `--no-draft` to avoid assistant memory and feature collection overhead entirely. These are workload-specific measurements, not a quality comparison with higher-precision checkpoints.
 
+#### Measure single-stream Glimmer on M5 Max
+
+Use the same target and assistant for all trials. Run on an idle, plugged-in Mac with no other model servers. The script starts and stops each loopback server, warms it up, then measures **prose and counting separately**. It compares plain greedy, adaptive DFlash-2, and an experimental configuration with both matrix acceleration and timed drafting. Pass `--baseline /path/to/v0.5.10/lunatic-local` to use an older binary for the plain run.
+
+```bash
+cargo build --release --locked --features metal --bin lunatic-local
+python3 scripts/bench_glimmer_metal.py \
+  /path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  /path/to/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --trials 3 --tokens 128 --quality --output /tmp/glimmer-results
+```
+
+The report shows median time to first visible content and approximate decode rate (completion tokens minus one, divided by time from first content to stream completion). Prefix caches can be warm; per-trial JSON includes the cached token count. A changed reply hash, finish reason or token count fails the comparison. `--quality` also checks the 24 short replies and finish reasons. Check the logs for accepted proposals and verification times. Counting results do **not** predict prose speed.
+
+To isolate the experimental changes when running `serve`:
+
+- `LUNATIC_ENABLE_NAX=1` requests Metal 4 cooperative matrix operations for Q4_K prefill and verification on M5+. `LUNATIC_GLIMMER_MPP=1` also permits the Metal Performance Primitives implementation on earlier Macs with Metal 4, without M5 hardware acceleration. Both keep FP32 inputs and accumulation. Different floating-point reduction orders can change close predictions.
+- `LUNATIC_GLIMMER_PROSE=1` with `--draft` and no explicit draft width tries speculation even without repeated text when the output budget is at least 32 tokens. After three greedy steps it measures the cost per emitted token over two rounds, widens profitable fully accepted blocks, and pauses losing drafts for 48–192 greedy steps. Trials can cost more than plain decoding, so this is off by default. `LUNATIC_DFLASH_PROFILE=1` logs round timings.
+
 #### Check Glimmer quality
 
 [AtomicChat's published neutral evaluation](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/blob/main/results.json) reports perplexity 3.746 for IQ2_XS versus 3.132 for Q3_K_M and top-1 agreement with the reference of 81.42% versus 91.64% (16 chunks, 2,048 tokens each). These are publisher measurements, not local accuracy scores.

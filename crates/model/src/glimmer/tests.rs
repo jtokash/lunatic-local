@@ -1,7 +1,7 @@
 use super::*;
 use half::f16;
 
-fn upload<T: bytemuck::Pod>(gpu: &Gpu, data: &[T]) -> Result<Buf> {
+pub(super) fn upload<T: bytemuck::Pod>(gpu: &Gpu, data: &[T]) -> Result<Buf> {
     let raw = bytemuck::cast_slice(data);
     let b = gpu.alloc(raw.len() as u64)?;
     gpu.write_buf(&b, raw)?;
@@ -10,7 +10,7 @@ fn upload<T: bytemuck::Pod>(gpu: &Gpu, data: &[T]) -> Result<Buf> {
 
 // Hosted macOS VMs expose a virtual Metal device without simdgroup_matrix.
 // Only skip that capability mismatch; propagate all other initialization errors.
-fn hardware_gpu(device: Result<Gpu>) -> Result<Option<Gpu>> {
+pub(super) fn hardware_gpu(device: Result<Gpu>) -> Result<Option<Gpu>> {
     match device {
         Err(err)
             if err

@@ -113,6 +113,10 @@ impl Step {
                 y = n;
             }
             4 | 8 => x = (k * n).div_ceil(1024),
+            13 => {
+                x = k.div_ceil(512);
+                y = n - 1;
+            }
             _ => unreachable!(),
         }
         Item::Dispatch2(pipe, bytemuck::cast_slice(&self.params), x, y, self.barrier)
@@ -175,8 +179,12 @@ fn pipeline(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf]) -> Result<Pipe> {
     } else {
         ""
     };
-    let src =
-        format!("#define OP {op}\n#define QTYPE {ty}\n#define BLOCK_BYTES {bytes}\n{grid}\n{MSL}");
+    // Metal 4 also implements MPP on pre-M5 hardware. Allow an explicit
+    // opt-in for parity testing without pretending the device has NAX.
+    let mpp = u32::from(ty == 12 && std::env::var("LUNATIC_GLIMMER_MPP").as_deref() == Ok("1"));
+    let src = format!(
+        "#define OP {op}\n#define QTYPE {ty}\n#define BLOCK_BYTES {bytes}\n#define GLIMMER_REQUEST_MPP {mpp}\n{grid}\n{MSL}"
+    );
     gpu.native_pipe(
         &src,
         bufs,
@@ -198,6 +206,7 @@ fn pipeline(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf]) -> Result<Pipe> {
             32,
             if ty == 12 { 64 } else { 32 },
             256,
+            32,
             32,
         ][op as usize],
     )
@@ -557,10 +566,17 @@ impl Glimmer {
         } else {
             steps_per_layer
         };
+        let resident = submission_steps == p.steps.len();
         let decode = p
             .steps
             .chunks(submission_steps)
-            .map(|batch| gpu.record_items(&batch.iter().map(|s| s.item(1)).collect::<Vec<_>>()))
+            .map(|batch| {
+                let mut items: Vec<_> = batch.iter().map(|s| s.item(1)).collect();
+                if let Some(d) = draft.as_ref().filter(|_| resident) {
+                    items.extend(d.tail(false).map(|s| s.item(1)));
+                }
+                gpu.record_items(&items)
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             draft,
@@ -606,7 +622,8 @@ impl Glimmer {
         let n = ids.len() as u32;
         gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[pos as u32, n]))?;
         gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
-        let result = if n == 1 && head {
+        let resident = self.decode.len() == 1;
+        let result = if n == 1 && head && !verify {
             if self.decode.len() > 1 {
                 gpu.submit_streaming(&self.decode)
             } else {
@@ -624,13 +641,16 @@ impl Glimmer {
             self.steps[..end]
                 .chunks(self.submission_steps)
                 .try_for_each(|batch| {
-                    let items = batch.iter().map(|s| s.item(n)).collect::<Vec<_>>();
+                    let mut items = batch.iter().map(|s| s.item(n)).collect::<Vec<_>>();
+                    if let Some(d) = self.draft.as_ref().filter(|_| resident) {
+                        items.extend(d.tail(verify).map(|s| s.item(n)));
+                    }
                     gpu.run_items(&items, 1).map(|_| ())
                 })
         };
         let result = result.and_then(|_| {
-            if let Some(d) = &self.draft {
-                d.inject(gpu, n, verify)?;
+            if let Some(d) = self.draft.as_ref().filter(|_| !resident) {
+                d.inject_streaming(gpu, n, verify)?;
             }
             Ok(())
         });

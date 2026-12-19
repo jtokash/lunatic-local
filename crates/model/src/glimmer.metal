@@ -2,6 +2,14 @@
 // active token count; recorded dispatches never bake in a cache position.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#if QTYPE == 12 && (OP == 5 || OP == 6 || OP == 10 || OP == 12) && \
+    (LUNATIC_HAS_NAX || GLIMMER_REQUEST_MPP) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define GLIMMER_MPP 1
+#else
+#define GLIMMER_MPP 0
+#endif
 using namespace metal;
 struct Frame { uint pos, n; };
 struct Params { uint k, m, ring, window; float eps, theta, scale, cap; };
@@ -298,7 +306,8 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
 // Short verifiers produce 8x16 or 16x32 outputs and load activations
 // directly from CHUNK-padded scratch. Longer prefill tiles
 // share activations across SIMD groups. Padding never enters KV.
-kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+// Metal tensor inputs require a non-const element type. X is read only.
+kernel void main0(device const uchar *w [[buffer(0)]], device float *x [[buffer(1)]],
                   device float *out [[buffer(2)]], constant Frame &f [[buffer(3)]],
                   constant Params &p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                   uint i [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -310,9 +319,28 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
     constexpr uint groups=tile/(cols*8);
     threadgroup float sw[tile*ks], sx[small ? 1 : tile*32];
     uint tr=(sg/groups)*rows*8, wr=(sg%groups)*cols*8;
+#if GLIMMER_MPP
+    // W[M,K] x X[N,K]^T. Keep both inputs and the accumulator in FP32.
+    // Short verifiers have private per-SIMD scratch, not a workgroup barrier.
+    constexpr int M=cols*8, N=rows*8, K=ks;
+    constexpr auto desc=mpp::tensor_ops::matmul2d_descriptor(
+        M,N,K,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc,execution_simdgroup> op;
+    using Tile=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>;
+#if OP == 10 || OP == 12
+    using Input=tensor<device float,dextents<int32_t,2>,tensor_inline>;
+#else
+    using Input=Tile;
+#endif
+    auto acc=op.get_destination_cooperative_tensor<Tile,Input,float>();
+    #pragma unroll
+    for(uint16_t j=0;j<acc.get_capacity();++j)
+        if(acc.is_valid_element(j)) acc[j]=0.f;
+#else
     simdgroup_float8x8 acc[rows][cols];
     for (uint a=0;a<rows;++a) for (uint b=0;b<cols;++b)
         acc[a][b]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+#endif
     for (uint k=0;k<p.k;k+=ks) {
         if(small) simdgroup_barrier(mem_flags::mem_threadgroup);
 #if QTYPE == 12 && (OP == 10 || OP == 12)
@@ -364,6 +392,15 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
 #endif
         if(small) simdgroup_barrier(mem_flags::mem_threadgroup);
         else threadgroup_barrier(mem_flags::mem_threadgroup);
+#if GLIMMER_MPP
+        auto weights=Tile(sw+wr*ks,dextents<int32_t,2>(K,M),array<int32_t,2>{1,K});
+#if OP == 10 || OP == 12
+        auto inputs=Input(x+(g.y*tile+tr)*p.k+k,dextents<int32_t,2>(K,N),array<int32_t,2>{1,int(p.k)});
+#else
+        auto inputs=Input(sx+tr*ks,dextents<int32_t,2>(K,N),array<int32_t,2>{1,K});
+#endif
+        op.run(weights,inputs,acc);
+#else
         #pragma unroll
         for (uint j0=0;j0<ks;j0+=8) {
             simdgroup_float8x8 mx[rows],mw[cols];
@@ -376,9 +413,22 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
             for (uint a=0;a<rows;++a) for (uint b=0;b<cols;++b)
                 simdgroup_multiply_accumulate(acc[a][b],mx[a],mw[b],acc[a][b]);
         }
+#endif
     }
+#if GLIMMER_MPP
+    #pragma unroll
+    for(uint16_t j=0;j<acc.get_capacity();++j) {
+        if(acc.is_valid_element(j)) {
+            auto coord=acc.get_multidimensional_index(j);
+            uint t=g.y*tile+tr+uint(coord[0]);
+            uint row=g.x*tile+wr+uint(coord[1]);
+            if(t<f.n) out[t*p.m+row]=acc[j];
+        }
+    }
+#else
     for (uint a=0;a<rows;++a) for (uint b=0;b<cols;++b)
         simdgroup_store(acc[a][b],out+(g.y*tile+tr+a*8)*p.m+g.x*tile+wr+b*8,p.m);
+#endif
 }
 #elif OP == 1 || OP == 7
 // Pre-norm or fused post-norm + residual. 256 threads per token.
