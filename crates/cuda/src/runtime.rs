@@ -473,7 +473,7 @@ impl DeviceBuffer {
         }
         let _g = CtxGuard::push(self.ctx.raw())?;
         check(
-            sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src as *const c_void, len, stream.raw()),
+            unsafe { sys::cuMemcpyHtoDAsync_v2(self.ptr + off as u64, src as *const c_void, len, stream.raw()) },
             "cuMemcpyHtoDAsync_v2",
         )
     }
