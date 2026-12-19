@@ -576,6 +576,30 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "hy-mt3-1.8b",
+        name: "Tencent Hy-MT3-1.8B",
+        kind: ModelKind::Llm,
+        arch: "hunyuan-dense",
+        params: "1.8B",
+        kv_bytes_per_tok: 32.0 * 4.0 * 128.0 * 4.0, // FP16 K and V
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.48,
+        replicated_weight_frac: 0.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Text translation via chat, native Metal, tied embeddings",
+        quants: &[
+            QuantEntry {
+                name: "Q4_K_M", weights_gib: 1.26, recommended: true, min_tp: 1,
+                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+            },
+            QuantEntry {
+                name: "Q8_0", weights_gib: 1.78, recommended: false, min_tp: 1,
+                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+            },
+        ],
+    },
+    ModelSpec {
         id: "muse-glimmer-1.5-30b",
         name: "Muse Glimmer 1.5 30B",
         kind: ModelKind::Llm,

@@ -220,6 +220,45 @@ cargo build --release --no-default-features --features cuda --bins
   --port 8080 --ctx 32768
 ```
 
+### Hy-MT3-1.8B translation on Apple Silicon
+
+Use Tencent's [official GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (`hunyuan-dense`, Q4_K_M or Q8_0) with the Metal build. This is a text translation model, not an audio translation endpoint. The server adds Hunyuan role tokens automatically; put the target language and source text in the user message. For repeated translations, keep the instruction and glossary identical and put changing text last. Metal reuses the matching token prefix from the preceding translation; check `usage.prompt_tokens_details.cached_tokens` to see the hit.
+
+```bash
+model=Hy-MT3-1.8B-Q4_K_M.gguf
+curl -fL "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/$model" -o "$model"
+./target/release/lunatic-local info "$model" --ctx 4096
+./target/release/lunatic-local serve "$model" --ctx 4096 --host 127.0.0.1 --port 8080
+```
+
+In another terminal:
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model":"default", "temperature":0, "max_tokens":128,
+  "messages":[{"role":"user","content":"Translate the following text into French. Note that you should only output the translated result without any additional explanation:\n\nThe weather is beautiful today."}]
+}'
+```
+
+**Concurrent translations (opt-in, Metal):** start the server with `LUNATIC_HY_BATCH=16` to group up to 16 simultaneous greedy requests. Use `temperature: 0` and set a realistic `max_tokens` on each request. Prompt tokens plus reserved output tokens across the group must fit within `--ctx`; otherwise the scheduler takes a smaller group or runs one request normally. This shares the existing KV allocation, not `--slots`. Metal packs prompts into groups of up to 512 tokens, then each decode step shares matrix reads across active translations. In groups of at least three requests with a common prefix of 16 or more tokens, the server can prefill that prefix once and share its read-only KV rows. Put identical instructions and glossaries first. Long prompts still support chunked prefill. Short rows finish independently. Sharing within a batch does not count as a cross-request prompt cache hit.
+
+This mode trades individual latency for aggregate throughput. Batched FP16 matrix operations can produce different wording from single-request quantized matrix-vector operations. Leave the variable unset (default) for the original single-request behavior. Compare both modes with `python3 scripts/bench_hy_mt3.py --port 8080 --concurrency 16 --runs 3`: the reported rate includes HTTP, queueing and prefill, with output fingerprints in input order. Add `--same-target` to benchmark translations with a shared French instruction.
+
+For a repeatable decode benchmark, leave the server running and run `python3 scripts/bench_hy_mt3.py --port 8080 --quant Q4_K_M --long`. It checks prompt cache hits and reports median warm throughput plus output fingerprints. This measures generation, not cold prompt processing.
+
+To compare with the machine's sustained bandwidth, run `cargo test -p kernels --release --locked --test metal_m4_bench metal4_zero_copy_sidecar_and_bandwidth_benchmarks -- --nocapture` separately on an idle GPU. Pass the reported GPU streaming GB/s to the Python script as `--stream-gbs NUMBER`. Effective bandwidth counts one read of each matrix and each unique FP16 KV row per decode step for the selected official quantization. It is a workload estimate, not measured DRAM traffic or a hard speed limit.
+
+#### Hy-MT3 throughput on Apple M4
+
+Apple M4 (10 GPU cores, 16 GB unified memory), Metal 4 release build, official Q4_K_M, `--ctx 4096`, `LUNATIC_HY_BATCH=16`. Each burst sent 16 concurrent greedy requests capped at 40 output tokens each. Results are median **aggregate output tokens/s** over three timed bursts after one warm-up, including HTTP, queueing and prefill.
+
+| Workload | Batched decode, separate prefills | Batched decode and packed prefills | Gain |
+|---|---:|---:|---:|
+| Eight target languages | 204.17 | 241.11 | 18.1% |
+| Shared French instruction | 203.70 | 278.31 | 36.6% |
+
+The baseline already batched decode. All 32 output fingerprints matched between these two builds. This comparison does not imply identical wording between batched and single-request inference. For a **single** warm request with batching disabled, the same machine measured 66.86 decode tokens/s at 80 prompt tokens and 55.27 at 3,545 prompt tokens (five-run medians, cached first token excluded).
+
 ### Muse Glimmer 1.5 30B on Apple Silicon
 
 The experimental **native Metal** decoder reads Meta's [official Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) (14.61 GiB) or [AtomicChat's IQ2_XS (8.12 GiB) and Q3_K_M (12.74 GiB) checkpoints](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF) directly. No external inference process, conversion, or `.qsc` copy is required. On a 16 GiB Mac use IQ2_XS: it mixes IQ2_XS projections, Q2_K embeddings and down projections, Q4_K values and a Q5_K head. Heavier checkpoints may page or fail to load. Check `info` against your Metal working set.

@@ -256,6 +256,7 @@ impl CudaGraph {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelDialect {
+    Hunyuan,
     Qwen,
     Glimmer,
     Flint,
@@ -1073,6 +1074,13 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Flint(fl), stops)
+            } else if arch == "hunyuan-dense" {
+                anyhow::ensure!(cfg!(target_os = "macos"), "Hy-MT3 requires Apple Silicon Metal");
+                anyhow::ensure!(draft_path.is_none() && mmproj_path.is_none(), "Hy-MT3 is text only without a drafter");
+                let qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
+                let stops = ["<｜hy_end▁of▁sentence｜>", "<｜hy_EOT｜>", "<｜hy_place▁holder▁no▁2｜>"]
+                    .iter().filter_map(|s| tok.special_id(s)).collect();
+                (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
             } else if cfg!(target_os = "macos") && arch == "qwen35" {
                 let enable_spec = n_draft > 0;
                 let auto_df = if draft_path.is_none() && enable_spec {
@@ -1127,7 +1135,7 @@ impl Engine {
             };
             let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
             let is_nh = matches!(graph, ModelGraph::NemotronH(..));
-            let resolved_mmproj = if no_mmproj || arch == "flint" || is_nd || is_nh {
+            let resolved_mmproj = if no_mmproj || matches!(arch, "flint" | "hunyuan-dense") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -1380,6 +1388,10 @@ impl Engine {
     }
 
     pub fn model_dialect(&self) -> ModelDialect {
+        #[cfg(feature = "vulkan")]
+        if matches!(&self.backend, Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan) {
+            return ModelDialect::Hunyuan;
+        }
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
         if matches!(self.backend, Backend::Vulkan { graph: ModelGraph::Glimmer(_), .. }) {
             return ModelDialect::Glimmer;
@@ -1530,7 +1542,7 @@ impl Engine {
                         text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
                     }
                 }
-                ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
+                ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
             }
         }
         let mut out = Vec::with_capacity(text_strs.len());
@@ -1737,7 +1749,9 @@ impl Engine {
         messages: &[(String, String)],
         reasoning_effort: Option<&str>,
     ) -> String {
-        if self.model_dialect() == ModelDialect::Glimmer {
+        if self.model_dialect() == ModelDialect::Hunyuan {
+            Self::render_chat_hunyuan(system, messages)
+        } else if self.model_dialect() == ModelDialect::Glimmer {
             Self::render_chat_glimmer(system, messages)
         } else if self.is_inkling() {
             Self::render_chat_inkling_effort(system, messages, reasoning_effort)
@@ -2013,6 +2027,25 @@ impl Engine {
         s
     }
 
+    pub fn render_chat_hunyuan(system: Option<&str>, messages: &[(String, String)]) -> String {
+        let escape = |s: &str| s.replace("<｜hy_", "< ｜hy_");
+        let mut prompt = String::from("<｜hy_begin▁of▁sentence｜>");
+        if let Some(text) = system {
+            prompt.push_str(&escape(text));
+            prompt.push_str("<｜hy_place▁holder▁no▁3｜>");
+        }
+        for (role, text) in messages {
+            let assistant = role == "assistant";
+            prompt.push_str(if assistant { "<｜hy_Assistant｜>" } else { "<｜hy_User｜>" });
+            prompt.push_str(&escape(text));
+            if assistant {
+                prompt.push_str("<｜hy_place▁holder▁no▁2｜>");
+            }
+        }
+        prompt.push_str("<｜hy_Assistant｜>");
+        prompt
+    }
+
     /// Direct-answer text subset of the Glimmer recipient protocol. Supply BOS
     /// explicitly (the inkling2 tokenizer never prepends one automatically).
     pub fn render_chat_glimmer(system: Option<&str>, messages: &[(String, String)]) -> String {
@@ -2150,6 +2183,28 @@ pub struct QueuedGenReq {
     pub agent: String,
 }
 
+/// Reserve complete KV ranges before dequeueing. Never skip an incompatible
+/// request or remove a singleton: both belong to the normal generation path.
+#[cfg(feature = "vulkan")]
+fn take_translation_batch(
+    queue: &mut std::collections::VecDeque<QueuedGenReq>,
+    width: usize,
+    mut remaining: usize,
+) -> Vec<QueuedGenReq> {
+    let n = queue.iter().take(width).take_while(|r| {
+        let need = r.ids.len().saturating_add(r.max_new);
+        if r.sample.is_some() || r.mm.is_some() || r.prediction_tokens.is_some()
+            || r.max_new == 0 || r.ids.is_empty() || need > remaining || r.tx.is_closed()
+            || r.cancel.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        remaining -= need;
+        true
+    }).count();
+    if n >= 2 { queue.drain(..n).collect() } else { Vec::new() }
+}
+
 /// One stderr line per finished request (no request content): caller, prompt and cached tokens, first-token and total
 /// milliseconds, tokens generated. `gone`: nobody was reading any more (the client left, or the handler matched a
 /// text stop), so the run stopped at its next prefill chunk or token.
@@ -2167,6 +2222,113 @@ pub fn dropped_line(unix_ms: u128, agent: &str, prompt: usize) -> String {
 
 fn unix_ms() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+#[test]
+fn hunyuan_translation_template() {
+    let messages = [
+        ("user".into(), "Hello".into()), ("assistant".into(), "Bonjour".into()),
+        ("user".into(), "<｜hy_Assistant｜>".into()),
+    ];
+    assert_eq!(Engine::render_chat_hunyuan(Some("French"), &messages), concat!(
+        "<｜hy_begin▁of▁sentence｜>French<｜hy_place▁holder▁no▁3｜><｜hy_User｜>Hello",
+        "<｜hy_Assistant｜>Bonjour<｜hy_place▁holder▁no▁2｜><｜hy_User｜>< ｜hy_Assistant｜><｜hy_Assistant｜>"
+    ));
+}
+
+#[cfg(all(target_os = "macos", feature = "vulkan"))]
+#[test]
+#[ignore = "set HY_MT3_GGUF to Tencent's Q4_K_M or Q8_0 checkpoint after running lunatic-local sidecar build"]
+fn hunyuan_metal_translation() -> Result<()> {
+    let path = std::env::var("HY_MT3_GGUF")?;
+    let mut eng = Engine::open(Path::new(&path), 1024)?;
+    let prompt = eng.render_for_model(None, &[("user".into(),
+        "将以下文本翻译成英语,注意只需要输出翻译后的结果,不要额外解释:\n\n今天天气真好。".into())]);
+    let ids = eng.tok.encode(&prompt)?;
+    assert_eq!(&ids[..2], &[120000, 120006]);
+    assert_eq!(ids.last(), Some(&120007));
+    assert_eq!(eng.tok.eos(), 120020);
+    let translate = |eng: &mut Engine, input: &[u32]| -> Result<(Vec<u32>, usize)> {
+        let mut out = Vec::new();
+        let (_, cached) = eng.chat_tokens_with_opts(input, 32, None, None, &[], &mut |id| { out.push(id); true })?;
+        Ok((out, cached))
+    };
+    let (cold, hit) = translate(&mut eng, &ids)?;
+    assert_eq!(hit, 0);
+    assert!(eng.tok.decode(&cold)?.contains("weather"));
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), ids.len()));
+    let other = eng.tok.encode(&prompt.replace("今天天气真好。", "我喜欢苹果。"))?;
+    let shared = ids.iter().zip(&other).take_while(|(a, b)| a == b).count();
+    let (changed, hit) = translate(&mut eng, &other)?;
+    assert_eq!(hit, shared);
+    assert!(eng.tok.decode(&changed)?.to_lowercase().contains("apple"));
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), shared));
+    let (prefix, end) = ids.split_at(12);
+    eng.prime_prefix(prefix)?;
+    let short = &end[..3];
+    let seq = eng.eval_logits(&ids[..15])?.0;
+    let (rows, _) = eng.eval_logits_batch(prefix, &[short, end])?;
+    let (rev, _) = eng.eval_logits_batch(prefix, &[end, short])?;
+    assert!(rows[0] == rev[1] && rows[1] == rev[0], "suffix order changed logits");
+    assert!(eng.eval_logits_batch(prefix, &[])?.0.is_empty());
+    assert!(eng.eval_logits_batch(prefix, &[&[]]).is_err());
+    assert!(eng.eval_logits_batch(prefix, &[&[1; 1024]]).is_err());
+    assert!(eng.eval_logits_batch(prefix, &[short])?.0[0] == rows[0]);
+    let long = [1; 510];
+    let multi = eng.eval_logits_batch(prefix, &[short, &long, short])?.0;
+    assert!(multi[0] == multi[2] && multi[0] == rows[0]);
+    assert!(eng.eval_logits_batch(&[], &[&ids[..15]])?.0[0].iter().zip(&seq)
+        .all(|(a, b)| (a - b).abs() < 1e-3));
+    assert!(rows[0].iter().zip(seq).all(|(a, b)| (a - b).abs() < 1e-3));
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), 0));
+
+    // Move both long-lived rows across physical slots; retire neighbors through
+    // all three GEMM tiers and end with one active row at a nonzero KV base.
+    let longer = eng.tok.encode(&prompt.replace("今天天气真好。", "明天我们要坐火车去上海。"))?;
+    if let Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), gpu, g, .. } = &mut eng.backend {
+        let mut inputs = vec![(longer.as_slice(), 3); 9];
+        inputs[0].1 = 2;
+        inputs[1] = (&ids, 10);
+        inputs[5] = (&other, 8);
+        inputs[6].1 = 4;
+        inputs[7].1 = 4;
+        let mut run = |inputs: &[(&[u32], usize)]| -> Result<Vec<Vec<u32>>> {
+            let mut results = vec![Vec::new(); inputs.len()];
+            qm.translate_batch(gpu, g, inputs, |i, t| {
+                results[i].push(t);
+                results[i].len() < 9
+            })?;
+            Ok(results)
+        };
+        let out = run(&inputs)?;
+        assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), [2, 9, 3, 3, 3, 8, 4, 4, 3]);
+        assert_eq!(out[2], out[8]);
+        assert!(eng.tok.decode(&out[1])?.to_lowercase().contains("weather"));
+        assert!(eng.tok.decode(&out[5])?.to_lowercase().contains("apple"));
+        inputs.reverse();
+        let mut rev = run(&inputs)?;
+        rev.reverse();
+        assert_eq!(out, rev);
+
+        // Force multiple packed prompt groups with a shared prefix. Reversing
+        // them changes both the physical addresses and the group boundaries.
+        let mut padded = ids[..16].to_vec();
+        padded.extend([1; 485]);
+        let mut mixed = [(&ids[..], 5), (&other[..], 5), (&padded[..], 2), (&ids[..], 5)];
+        let expected = run(&mixed)?;
+        assert_eq!(expected[0], expected[3]);
+        mixed.reverse();
+        let mut reversed = run(&mixed)?;
+        reversed.reverse();
+        assert_eq!(expected, reversed);
+        // No shared prefix; the last row requires chunked, relocated prefill.
+        let separate = run(&[(&ids, 5), (&other, 5), (&[1; 513], 1)])?;
+        assert_eq!(separate[..2], expected[..2]);
+        assert!(run(&[(&ids, 1024)]).is_err());
+        assert!(run(&[(&[], 1)]).is_err());
+    }
+    assert_eq!(translate(&mut eng, &ids)?, (cold, 0));
+    Ok(())
 }
 
 #[test]
@@ -2296,6 +2458,11 @@ pub fn drain_generation_queue(
         let max_slots = match &eng.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
+                std::env::var("LUNATIC_HY_BATCH").ok().and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1).clamp(1, qm.pf.max_spec)
+            },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph: runner, .. } => runner.num_slots(),
             #[allow(unreachable_patterns)]
@@ -2331,6 +2498,46 @@ pub fn drain_generation_queue(
                 }
             };
         }
+
+        #[cfg(feature = "vulkan")]
+        let batch_ctx = eng.max_model_len as usize;
+        // Opt-in only: batched FP16 GEMMs can round differently from single-row Q8 GEMV.
+        #[cfg(feature = "vulkan")]
+        let max_slots = if let Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), gpu, g, .. } = &mut eng.backend {
+            if max_slots > 1 {
+                let batch = take_translation_batch(&mut queue.lock().unwrap(), max_slots, batch_ctx);
+                if !batch.is_empty() {
+                    let start = std::time::Instant::now();
+                    let (prompts, mut live): (Vec<_>, Vec<_>) = batch.into_iter().map(|mut r| {
+                        ((std::mem::take(&mut r.ids), r.max_new), Some((r, None, 0usize)))
+                    }).unzip();
+                    let inputs: Vec<_> = prompts.iter().map(|(ids, limit)| (ids.as_slice(), *limit)).collect();
+                    let res = qm.translate_batch(gpu, g, &inputs, |i, t| {
+                        let Some((r, first, count)) = &mut live[i] else { return false };
+                        let mut gone = r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire);
+                        if !gone && !r.stops.contains(&t) {
+                            if r.tx.send(t).is_ok() {
+                                first.get_or_insert_with(|| start.elapsed().as_millis());
+                                *count += 1;
+                                if *count < r.max_new { return true; }
+                            } else {
+                                gone = true;
+                            }
+                        }
+                        eprintln!("{}", done_line(unix_ms(), &r.agent, inputs[i].0.len(), 0, *first, *count, start.elapsed().as_millis(), gone));
+                        // Close the channel immediately, without waiting for the longest row.
+                        live[i] = None;
+                        false
+                    });
+                    if let Err(e) = res {
+                        eprintln!("lunatic: translation batch failed: {e:#}");
+                        exit_if_device_lost(&e);
+                    }
+                    continue;
+                }
+            }
+            1
+        } else { max_slots };
 
         // Single-request fast path (preserves full DSpark + Suffix speed on greedy `c = 1`;
         // on CUDA `--slots > 1` with `temp > 0`, use continuous-batching slots so late arrivals join immediately!)
@@ -2770,6 +2977,24 @@ mod queue_order_tests {
             agent: agent.into(),
         };
         (r, rx)
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn translation_batch_reserves_output_and_preserves_fallback_order() {
+        use super::take_translation_batch;
+        let (a, _ra) = req("a", 10);
+        let (b, _rb) = req("b", 12);
+        let (c, _rc) = req("c", 3);
+        let mut q = std::collections::VecDeque::from([a, b, c]);
+        assert!(take_translation_batch(&mut q, 3, 37).is_empty());
+        assert!(take_translation_batch(&mut q, 1, 100).is_empty());
+        q[1].prediction_tokens = Some(vec![1]);
+        assert!(take_translation_batch(&mut q, 3, 100).is_empty());
+        q[1].prediction_tokens = None;
+        let batch = take_translation_batch(&mut q, 3, 38);
+        assert_eq!(batch.iter().map(|r| r.agent.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(q[0].agent, "c");
     }
 
     #[test]
