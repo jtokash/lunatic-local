@@ -46,6 +46,11 @@ pub enum CudaGraph {
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
     Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
     NemoChonk(Box<cuda::NemoChonkCuda>),
+    NemotronH {
+        runner: Box<cuda::NemotronHCuda>,
+        use_spec: bool,
+    },
+    NemotronDecision(Box<cuda::NemotronDecisionCuda>),
 }
 
 #[cfg(feature = "cuda")]
@@ -56,6 +61,8 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.reset(),
             Self::Qwen4HfTp2(r) => r.reset(),
             Self::NemoChonk(r) => r.reset(),
+            Self::NemotronH { runner, .. } => runner.reset(),
+            Self::NemotronDecision(_) => Ok(()),
         }
     }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
@@ -64,6 +71,8 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
             Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
             Self::NemoChonk(r) => r.reset_seq_slot(slot),
+            Self::NemotronH { runner, .. } => runner.reset(),
+            Self::NemotronDecision(_) => Ok(()),
         }
     }
     pub fn has_draft(&self) -> bool {
@@ -72,6 +81,8 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.has_draft(),
             Self::Qwen4HfTp2(r) => r.has_draft(),
             Self::NemoChonk(r) => r.has_draft(),
+            Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
+            Self::NemotronDecision(_) => false,
         }
     }
     pub fn kv_fp8(&self) -> bool {
@@ -80,6 +91,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.kv_fp8(),
             Self::Qwen4HfTp2(r) => r.kv_fp8(),
             Self::NemoChonk(r) => r.kv_fp8(),
+            Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -102,26 +114,31 @@ impl CudaGraph {
                 if r.has_draft() { "mtp-d3" } else { "plain" },
                 if r.kv_fp8() { "fp8_ds_mla" } else { "bf16" }
             ),
+            Self::NemotronH { runner, .. } => runner.backend_summary(),
+            Self::NemotronDecision(r) => r.backend_summary(),
         }
     }
     pub fn is_inkling(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_inkling(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
     pub fn is_qwen4(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_qwen4(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
-            Self::NemoChonk(_) => false,
+            Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
     pub fn is_flint(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_flint(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
+    }
+    pub fn is_nemotron_decision(&self) -> bool {
+        matches!(self, Self::NemotronDecision(_))
     }
     pub fn num_slots(&self) -> usize {
         match self {
@@ -129,6 +146,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.num_slots(),
             Self::Qwen4HfTp2(r) => r.num_slots(),
             Self::NemoChonk(r) => r.num_slots(),
+            Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
         }
     }
     pub fn slot_ctx_cap(&self) -> usize {
@@ -137,22 +155,26 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
             Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
             Self::NemoChonk(r) => r.slot_ctx_cap(),
+            Self::NemotronH { runner, .. } => runner.ctx_cap,
+            Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
         }
     }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
-            Self::Qwen4HfTp2(_) => Ok(0),
+            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
+            Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
         }
     }
     pub fn last_prefix_hit(&self) -> usize {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
             Self::Qwen4Hf(r) => r.last_prefix_hit(),
-            Self::Qwen4HfTp2(_) => 0,
+            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => 0,
             Self::NemoChonk(r) => r.last_prefix_hit(),
+            Self::NemotronH { runner, .. } => runner.last_prefix_hit,
         }
     }
     pub fn chat_stream(
@@ -184,6 +206,12 @@ impl CudaGraph {
                 r.generate_stream(ids, max_new, sample, sink)
             }
             Self::NemoChonk(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
+            Self::NemotronH { runner, use_spec } => runner
+                .generate_stream_with_burst(ids, max_new, sample, *use_spec, prediction_tokens, shadow_views, sink)
+                .map(|(_, st)| st),
+            Self::NemotronDecision(_) => {
+                bail!("model is a decision-only model and does not support text generation")
+            }
         }
     }
     pub fn generate_stream(
@@ -199,6 +227,12 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::Qwen4HfTp2(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::NemoChonk(r) => r.generate_stream(ids, max_new, sample, sink),
+            Self::NemotronH { runner, use_spec } => runner
+                .generate_stream(ids, max_new, sample, *use_spec, sink)
+                .map(|(_, st)| st),
+            Self::NemotronDecision(_) => {
+                bail!("model is a decision-only model and does not support text generation")
+            }
         }
     }
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
@@ -207,6 +241,10 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
             Self::NemoChonk(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
+            Self::NemotronH { runner, .. } => runner.eval_logits(ids),
+            Self::NemotronDecision(_) => {
+                bail!("model is a decision-only model and does not support next-token generation")
+            }
         }
     }
     pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
@@ -215,6 +253,8 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
+            Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
+            Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
         }
     }
     pub fn chat_stream_mm(
@@ -230,6 +270,8 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
+            Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
+            Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
         }
     }
     pub fn prefill_ragged_slots(
@@ -239,7 +281,9 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => bail!("multi-slot prefill_ragged_slots not supported on this backend"),
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+                bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
+            }
         }
     }
     pub fn step_batched_slots(
@@ -252,12 +296,14 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => bail!("multi-slot step_batched_slots not supported on this backend"),
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+                bail!("multi-slot step_batched_slots not supported for this CUDA engine")
+            }
         }
     }
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
         }
     }
@@ -268,7 +314,9 @@ impl CudaGraph {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+                anyhow::bail!("batched spec not supported for this CUDA engine")
+            }
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
         }
     }
@@ -276,6 +324,7 @@ impl CudaGraph {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelDialect {
+    Hunyuan,
     Qwen,
     Glimmer,
     Flint,
@@ -311,6 +360,8 @@ pub enum ModelGraph {
     Qwen35(model::qwen35_gpu::Qwen35Gpu, usize),
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Flint(model::flint_gpu::FlintGpu),
+    #[cfg(not(target_os = "macos"))]
+    GlimmerVk(Box<model::glimmer_gpu::GlimmerGpu>, Option<model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>),
     NemotronH(Box<model::nemotron_h_gpu::NemotronHGpu>, bool),
     #[cfg(target_os = "macos")]
     Glimmer(Box<model::glimmer::Glimmer>),
@@ -855,6 +906,111 @@ impl Engine {
             if prefer_cuda {
                 let g = gguf::Gguf::open(model)?;
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
+                let is_nd = model::nemotron_decision::is_nemotron_decision_gguf(&g);
+                let is_nh = matches!(arch, "nemotron_h" | "nemotron_h_moe");
+                if is_nd {
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
+                    let mut label_token_ids = Vec::with_capacity(cfg.labels.len());
+                    for lbl in &cfg.labels {
+                        let ids = tok.encode_no_special(lbl)?;
+                        if ids.len() != 1 {
+                            bail!("Nemotron-3.5-Decision label {lbl:?} tokenized to {} tokens (expected 1)", ids.len());
+                        }
+                        label_token_ids.push(ids[0]);
+                    }
+                    let sc_path = model.with_extension("qsc");
+                    let sc = match sidecar::Sidecar::open(&sc_path) {
+                        Ok(s) if !s.needs_rebuild(&g) => s,
+                        _ => {
+                            sidecar::build(&g, &sc_path, 4096)?;
+                            sidecar::Sidecar::open(&sc_path)?
+                        }
+                    };
+                    let nd = cuda::NemotronDecisionCuda::open_default(
+                        &g,
+                        &sc,
+                        label_token_ids,
+                        first_cuda_device_ordinal(devices_spec),
+                    )?;
+                    let max_model_len = nd.cfg.ctx_len;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::NemotronDecision(Box::new(nd)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops: Vec::new(),
+                    });
+                }
+                if is_nh {
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let cfg = model::nemotron_h::NemotronHConfig::from_gguf(&g)?;
+                    let sc_path = model.with_extension("qsc");
+                    let sc = match sidecar::Sidecar::open(&sc_path) {
+                        Ok(s) if !s.needs_rebuild(&g) => s,
+                        _ => {
+                            sidecar::build(&g, &sc_path, 4096)?;
+                            sidecar::Sidecar::open(&sc_path)?
+                        }
+                    };
+                    let use_spec = n_draft > 0;
+                    let ext_mtp_path = if use_spec && !cfg.has_inline_mtp {
+                        draft_path
+                            .map(Path::to_path_buf)
+                            .or_else(|| model::nemotron_h::discover_mtp_gguf(model))
+                    } else {
+                        None
+                    };
+                    let ext_mtp_loaded = if let Some(ref mp) = ext_mtp_path {
+                        let mg = gguf::Gguf::open(mp)?;
+                        let msc_path = mp.with_extension("qsc");
+                        let msc = match sidecar::Sidecar::open(&msc_path) {
+                            Ok(s) if !s.needs_rebuild(&mg) => s,
+                            _ => {
+                                sidecar::build(&mg, &msc_path, 4096)?;
+                                sidecar::Sidecar::open(&msc_path)?
+                            }
+                        };
+                        Some((mg, msc))
+                    } else {
+                        None
+                    };
+                    let eff_chunk = chunk.unwrap_or(512);
+                    let nh = cuda::NemotronHCuda::open_default(
+                        &g,
+                        &sc,
+                        ctx as usize,
+                        eff_chunk,
+                        ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                        use_spec,
+                        first_cuda_device_ordinal(devices_spec),
+                    )?;
+                    let mut extra_stops = Vec::new();
+                    if let Ok(v) = tok.encode("<|im_end|>") {
+                        if v.len() == 1 {
+                            extra_stops.push(v[0]);
+                        }
+                    }
+                    let max_model_len = nh.ctx_cap as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::NemotronH {
+                                runner: Box::new(nh),
+                                use_spec,
+                            },
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
                 if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
@@ -962,10 +1118,8 @@ impl Engine {
         #[cfg(feature = "vulkan")]
         {
             let g = gguf::Gguf::open(model)?;
+            #[cfg(target_os = "macos")]
             if g.meta.get_str("general.architecture") == Some("muse-glimmer") {
-                #[cfg(not(target_os = "macos"))]
-                bail!("Muse Glimmer requires Apple Silicon Metal");
-                #[cfg(target_os = "macos")]
                 {
                     anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native Glimmer is single-GPU text only");
                     let (gpu,glimmer) = model::glimmer::Glimmer::open(&g, ctx, draft_path, n_draft)?;
@@ -1122,6 +1276,41 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Flint(fl), stops)
+            } else if arch == "muse-glimmer" {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(&g)?;
+                    let gl = model::glimmer_gpu::GlimmerGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                    let df2 = if n_draft > 0 {
+                        if let Some(df_path) = model::qwen4_dflash2_gpu::discover_qwen4_dflash2(model, draft_path) {
+                            match model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu::open(&df_path, &g, &sc, &gpu, 256) {
+                                Ok(d) => {
+                                    eprintln!("lunatic-local: loaded Muse Glimmer DFlash-2 drafter {}", df_path.display());
+                                    Some(d)
+                                }
+                                Err(e) => {
+                                    eprintln!("lunatic-local: DFlash-2 drafter {} skipped: {e:#}", df_path.display());
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let stops = ["<|eot|>", "<|eom|>"].iter().filter_map(|s| tok.special_id(s)).collect();
+                    (ModelGraph::GlimmerVk(Box::new(gl), df2), stops)
+                }
+                #[cfg(target_os = "macos")]
+                unreachable!("handled above")
+            } else if arch == "hunyuan-dense" {
+                anyhow::ensure!(cfg!(target_os = "macos"), "Hy-MT3 requires Apple Silicon Metal");
+                anyhow::ensure!(draft_path.is_none() && mmproj_path.is_none(), "Hy-MT3 is text only without a drafter");
+                let qm = model::qwen35_metal::Qwen35MetalEngine::open(&g, &sc, &gpu, ctx, None, false)?;
+                let stops = ["<｜hy_end▁of▁sentence｜>", "<｜hy_EOT｜>", "<｜hy_place▁holder▁no▁2｜>"]
+                    .iter().filter_map(|s| tok.special_id(s)).collect();
+                (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
             } else if cfg!(target_os = "macos") && arch == "qwen35" {
                 let enable_spec = n_draft > 0;
                 let auto_df = if draft_path.is_none() && enable_spec {
@@ -1176,7 +1365,7 @@ impl Engine {
             };
             let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
             let is_nh = matches!(graph, ModelGraph::NemotronH(..));
-            let resolved_mmproj = if no_mmproj || arch == "flint" || is_nd || is_nh {
+            let resolved_mmproj = if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -1191,6 +1380,8 @@ impl Engine {
                     ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::GlimmerVk(..) => 0,
                     #[cfg(target_os = "macos")]
                     ModelGraph::Glimmer(_) => 0,
                 };
@@ -1357,6 +1548,8 @@ impl Engine {
                 ModelGraph::Qwen35(q35, nd) => (q35.has_mtp || q35.has_dflash()) && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => (q4.dflash2.is_some() || q4.has_mtp) && *nd > 0,
                 ModelGraph::Flint(_) | ModelGraph::NemotronDecision { .. } => false,
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(_, df2) => df2.is_some(),
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => false,
@@ -1413,12 +1606,25 @@ impl Engine {
         }
     }
 
+    pub fn is_glimmer(&self) -> bool {
+        match &self.backend {
+            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::GlimmerVk(..)),
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Glimmer(_)),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { .. } => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
     pub fn is_nemotron_decision(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::NemotronDecision { .. }),
             #[cfg(feature = "cuda")]
-            Backend::Cuda { .. } => false,
+            Backend::Cuda { graph, .. } => graph.is_nemotron_decision(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -1429,6 +1635,10 @@ impl Engine {
     }
 
     pub fn model_dialect(&self) -> ModelDialect {
+        #[cfg(feature = "vulkan")]
+        if matches!(&self.backend, Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan) {
+            return ModelDialect::Hunyuan;
+        }
         #[cfg(all(feature = "vulkan", target_os = "macos"))]
         if matches!(self.backend, Backend::Vulkan { graph: ModelGraph::Glimmer(_), .. }) {
             return ModelDialect::Glimmer;
@@ -1441,6 +1651,8 @@ impl Engine {
             ModelDialect::Inkling
         } else if self.is_flint() {
             ModelDialect::Flint
+        } else if self.is_glimmer() {
+            ModelDialect::Glimmer
         } else {
             ModelDialect::Qwen
         }
@@ -1449,6 +1661,14 @@ impl Engine {
     pub fn nemotron_decision_meta(&self) -> Option<(&[String], Option<u32>, u32)> {
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { graph: ModelGraph::NemotronDecision { engine, .. }, .. } = &self.backend {
+            return Some((
+                &engine.cfg.labels,
+                engine.cfg.state_end_token_id,
+                engine.cfg.readout_token_id,
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::NemotronDecision(engine), .. } = &self.backend {
             return Some((
                 &engine.cfg.labels,
                 engine.cfg.state_end_token_id,
@@ -1483,6 +1703,20 @@ impl Engine {
                 label_weights_f32,
                 label_token_ids.len(),
             )?;
+            return Ok((
+                logits,
+                input_ids.len(),
+                engine.cfg.temp_choice,
+                engine.cfg.temp_score,
+                engine.cfg.temp_noul,
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::NemotronDecision(engine), .. } = &mut self.backend {
+            let layout = model::nemotron_decision::DecisionAttnLayoutKind::from_env();
+            let (input_ids, pos_ids, segs, readouts) =
+                model::nemotron_decision::pack_decision_batch(layout, state_ids, suffixes);
+            let logits = engine.eval_readout_candidate_logits(&input_ids, &pos_ids, &segs, &readouts)?;
             return Ok((
                 logits,
                 input_ids.len(),
@@ -1581,7 +1815,7 @@ impl Engine {
                         text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
                     }
                 }
-                ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
+                ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
                 ModelDialect::Mistral => {
                     text_strs[i].push_str("[IMG]");
                 }
@@ -1623,6 +1857,8 @@ impl Engine {
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
                 ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
@@ -1670,6 +1906,8 @@ impl Engine {
                 ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                 ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
@@ -1729,6 +1967,8 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g, gpu, ids)?, 0)),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
                 ModelGraph::NemotronDecision { .. } => {
@@ -1760,9 +2000,15 @@ impl Engine {
                 ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g, prefix, suffixes),
                 ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(..) => {} // sequential fallback below
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => {} // sequential fallback below
             }
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::NemotronH { runner, .. }, .. } = &mut self.backend {
+            return runner.eval_logits_batch(prefix, suffixes);
         }
         let mut out = Vec::with_capacity(suffixes.len());
         let mut total_cached = 0usize;
@@ -1791,7 +2037,9 @@ impl Engine {
         messages: &[(String, String)],
         reasoning_effort: Option<&str>,
     ) -> String {
-        if self.model_dialect() == ModelDialect::Glimmer {
+        if self.model_dialect() == ModelDialect::Hunyuan {
+            Self::render_chat_hunyuan(system, messages)
+        } else if self.model_dialect() == ModelDialect::Glimmer {
             Self::render_chat_glimmer(system, messages)
         } else if self.tok.is_tekken() {
             mistral_chat::render_mistral_v15_simple(system, messages, reasoning_effort)
@@ -1969,6 +2217,11 @@ impl Engine {
                             let suffix = &ids[prefix..];
                             let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
+                        #[cfg(not(target_os = "macos"))]
+                        ModelGraph::GlimmerVk(gl, df2) => {
+                            let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
+                            let _ = gl.generate_stream(g, sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
+                        }
                         ModelGraph::NemotronH(nh, use_mtp) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                             if greedy && *use_mtp {
@@ -2067,6 +2320,25 @@ impl Engine {
             s.push_str("<think>\n");
         }
         s
+    }
+
+    pub fn render_chat_hunyuan(system: Option<&str>, messages: &[(String, String)]) -> String {
+        let escape = |s: &str| s.replace("<｜hy_", "< ｜hy_");
+        let mut prompt = String::from("<｜hy_begin▁of▁sentence｜>");
+        if let Some(text) = system {
+            prompt.push_str(&escape(text));
+            prompt.push_str("<｜hy_place▁holder▁no▁3｜>");
+        }
+        for (role, text) in messages {
+            let assistant = role == "assistant";
+            prompt.push_str(if assistant { "<｜hy_Assistant｜>" } else { "<｜hy_User｜>" });
+            prompt.push_str(&escape(text));
+            if assistant {
+                prompt.push_str("<｜hy_place▁holder▁no▁2｜>");
+            }
+        }
+        prompt.push_str("<｜hy_Assistant｜>");
+        prompt
     }
 
     /// Direct-answer text subset of the Glimmer recipient protocol. Supply BOS
@@ -2206,6 +2478,28 @@ pub struct QueuedGenReq {
     pub agent: String,
 }
 
+/// Reserve complete KV ranges before dequeueing. Never skip an incompatible
+/// request or remove a singleton: both belong to the normal generation path.
+#[cfg(feature = "vulkan")]
+fn take_translation_batch(
+    queue: &mut std::collections::VecDeque<QueuedGenReq>,
+    width: usize,
+    mut remaining: usize,
+) -> Vec<QueuedGenReq> {
+    let n = queue.iter().take(width).take_while(|r| {
+        let need = r.ids.len().saturating_add(r.max_new);
+        if r.sample.is_some() || r.mm.is_some() || r.prediction_tokens.is_some()
+            || r.max_new == 0 || r.ids.is_empty() || need > remaining || r.tx.is_closed()
+            || r.cancel.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        remaining -= need;
+        true
+    }).count();
+    if n >= 2 { queue.drain(..n).collect() } else { Vec::new() }
+}
+
 /// One stderr line per finished request (no request content): caller, prompt and cached tokens, first-token and total
 /// milliseconds, tokens generated. `gone`: nobody was reading any more (the client left, or the handler matched a
 /// text stop), so the run stopped at its next prefill chunk or token.
@@ -2223,6 +2517,113 @@ pub fn dropped_line(unix_ms: u128, agent: &str, prompt: usize) -> String {
 
 fn unix_ms() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}
+
+#[test]
+fn hunyuan_translation_template() {
+    let messages = [
+        ("user".into(), "Hello".into()), ("assistant".into(), "Bonjour".into()),
+        ("user".into(), "<｜hy_Assistant｜>".into()),
+    ];
+    assert_eq!(Engine::render_chat_hunyuan(Some("French"), &messages), concat!(
+        "<｜hy_begin▁of▁sentence｜>French<｜hy_place▁holder▁no▁3｜><｜hy_User｜>Hello",
+        "<｜hy_Assistant｜>Bonjour<｜hy_place▁holder▁no▁2｜><｜hy_User｜>< ｜hy_Assistant｜><｜hy_Assistant｜>"
+    ));
+}
+
+#[cfg(all(target_os = "macos", feature = "vulkan"))]
+#[test]
+#[ignore = "set HY_MT3_GGUF to Tencent's Q4_K_M or Q8_0 checkpoint after running lunatic-local sidecar build"]
+fn hunyuan_metal_translation() -> Result<()> {
+    let path = std::env::var("HY_MT3_GGUF")?;
+    let mut eng = Engine::open(Path::new(&path), 1024)?;
+    let prompt = eng.render_for_model(None, &[("user".into(),
+        "将以下文本翻译成英语,注意只需要输出翻译后的结果,不要额外解释:\n\n今天天气真好。".into())]);
+    let ids = eng.tok.encode(&prompt)?;
+    assert_eq!(&ids[..2], &[120000, 120006]);
+    assert_eq!(ids.last(), Some(&120007));
+    assert_eq!(eng.tok.eos(), 120020);
+    let translate = |eng: &mut Engine, input: &[u32]| -> Result<(Vec<u32>, usize)> {
+        let mut out = Vec::new();
+        let (_, cached) = eng.chat_tokens_with_opts(input, 32, None, None, &[], &mut |id| { out.push(id); true })?;
+        Ok((out, cached))
+    };
+    let (cold, hit) = translate(&mut eng, &ids)?;
+    assert_eq!(hit, 0);
+    assert!(eng.tok.decode(&cold)?.contains("weather"));
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), ids.len()));
+    let other = eng.tok.encode(&prompt.replace("今天天气真好。", "我喜欢苹果。"))?;
+    let shared = ids.iter().zip(&other).take_while(|(a, b)| a == b).count();
+    let (changed, hit) = translate(&mut eng, &other)?;
+    assert_eq!(hit, shared);
+    assert!(eng.tok.decode(&changed)?.to_lowercase().contains("apple"));
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), shared));
+    let (prefix, end) = ids.split_at(12);
+    eng.prime_prefix(prefix)?;
+    let short = &end[..3];
+    let seq = eng.eval_logits(&ids[..15])?.0;
+    let (rows, _) = eng.eval_logits_batch(prefix, &[short, end])?;
+    let (rev, _) = eng.eval_logits_batch(prefix, &[end, short])?;
+    assert!(rows[0] == rev[1] && rows[1] == rev[0], "suffix order changed logits");
+    assert!(eng.eval_logits_batch(prefix, &[])?.0.is_empty());
+    assert!(eng.eval_logits_batch(prefix, &[&[]]).is_err());
+    assert!(eng.eval_logits_batch(prefix, &[&[1; 1024]]).is_err());
+    assert!(eng.eval_logits_batch(prefix, &[short])?.0[0] == rows[0]);
+    let long = [1; 510];
+    let multi = eng.eval_logits_batch(prefix, &[short, &long, short])?.0;
+    assert!(multi[0] == multi[2] && multi[0] == rows[0]);
+    assert!(eng.eval_logits_batch(&[], &[&ids[..15]])?.0[0].iter().zip(&seq)
+        .all(|(a, b)| (a - b).abs() < 1e-3));
+    assert!(rows[0].iter().zip(seq).all(|(a, b)| (a - b).abs() < 1e-3));
+    assert_eq!(translate(&mut eng, &ids)?, (cold.clone(), 0));
+
+    // Move both long-lived rows across physical slots; retire neighbors through
+    // all three GEMM tiers and end with one active row at a nonzero KV base.
+    let longer = eng.tok.encode(&prompt.replace("今天天气真好。", "明天我们要坐火车去上海。"))?;
+    if let Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), gpu, g, .. } = &mut eng.backend {
+        let mut inputs = vec![(longer.as_slice(), 3); 9];
+        inputs[0].1 = 2;
+        inputs[1] = (&ids, 10);
+        inputs[5] = (&other, 8);
+        inputs[6].1 = 4;
+        inputs[7].1 = 4;
+        let mut run = |inputs: &[(&[u32], usize)]| -> Result<Vec<Vec<u32>>> {
+            let mut results = vec![Vec::new(); inputs.len()];
+            qm.translate_batch(gpu, g, inputs, |i, t| {
+                results[i].push(t);
+                results[i].len() < 9
+            })?;
+            Ok(results)
+        };
+        let out = run(&inputs)?;
+        assert_eq!(out.iter().map(Vec::len).collect::<Vec<_>>(), [2, 9, 3, 3, 3, 8, 4, 4, 3]);
+        assert_eq!(out[2], out[8]);
+        assert!(eng.tok.decode(&out[1])?.to_lowercase().contains("weather"));
+        assert!(eng.tok.decode(&out[5])?.to_lowercase().contains("apple"));
+        inputs.reverse();
+        let mut rev = run(&inputs)?;
+        rev.reverse();
+        assert_eq!(out, rev);
+
+        // Force multiple packed prompt groups with a shared prefix. Reversing
+        // them changes both the physical addresses and the group boundaries.
+        let mut padded = ids[..16].to_vec();
+        padded.extend([1; 485]);
+        let mut mixed = [(&ids[..], 5), (&other[..], 5), (&padded[..], 2), (&ids[..], 5)];
+        let expected = run(&mixed)?;
+        assert_eq!(expected[0], expected[3]);
+        mixed.reverse();
+        let mut reversed = run(&mixed)?;
+        reversed.reverse();
+        assert_eq!(expected, reversed);
+        // No shared prefix; the last row requires chunked, relocated prefill.
+        let separate = run(&[(&ids, 5), (&other, 5), (&[1; 513], 1)])?;
+        assert_eq!(separate[..2], expected[..2]);
+        assert!(run(&[(&ids, 1024)]).is_err());
+        assert!(run(&[(&[], 1)]).is_err());
+    }
+    assert_eq!(translate(&mut eng, &ids)?, (cold, 0));
+    Ok(())
 }
 
 #[test]
@@ -2352,6 +2753,11 @@ pub fn drain_generation_queue(
         let max_slots = match &eng.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
+                std::env::var("LUNATIC_HY_BATCH").ok().and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1).clamp(1, qm.pf.max_spec)
+            },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph: runner, .. } => runner.num_slots(),
             #[allow(unreachable_patterns)]
@@ -2387,6 +2793,46 @@ pub fn drain_generation_queue(
                 }
             };
         }
+
+        #[cfg(feature = "vulkan")]
+        let batch_ctx = eng.max_model_len as usize;
+        // Opt-in only: batched FP16 GEMMs can round differently from single-row Q8 GEMV.
+        #[cfg(feature = "vulkan")]
+        let max_slots = if let Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), gpu, g, .. } = &mut eng.backend {
+            if max_slots > 1 {
+                let batch = take_translation_batch(&mut queue.lock().unwrap(), max_slots, batch_ctx);
+                if !batch.is_empty() {
+                    let start = std::time::Instant::now();
+                    let (prompts, mut live): (Vec<_>, Vec<_>) = batch.into_iter().map(|mut r| {
+                        ((std::mem::take(&mut r.ids), r.max_new), Some((r, None, 0usize)))
+                    }).unzip();
+                    let inputs: Vec<_> = prompts.iter().map(|(ids, limit)| (ids.as_slice(), *limit)).collect();
+                    let res = qm.translate_batch(gpu, g, &inputs, |i, t| {
+                        let Some((r, first, count)) = &mut live[i] else { return false };
+                        let mut gone = r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire);
+                        if !gone && !r.stops.contains(&t) {
+                            if r.tx.send(t).is_ok() {
+                                first.get_or_insert_with(|| start.elapsed().as_millis());
+                                *count += 1;
+                                if *count < r.max_new { return true; }
+                            } else {
+                                gone = true;
+                            }
+                        }
+                        eprintln!("{}", done_line(unix_ms(), &r.agent, inputs[i].0.len(), 0, *first, *count, start.elapsed().as_millis(), gone));
+                        // Close the channel immediately, without waiting for the longest row.
+                        live[i] = None;
+                        false
+                    });
+                    if let Err(e) = res {
+                        eprintln!("lunatic: translation batch failed: {e:#}");
+                        exit_if_device_lost(&e);
+                    }
+                    continue;
+                }
+            }
+            1
+        } else { max_slots };
 
         // Single-request fast path (preserves full DSpark + Suffix speed on greedy `c = 1`;
         // on CUDA `--slots > 1` with `temp > 0`, use continuous-batching slots so late arrivals join immediately!)
@@ -2826,6 +3272,24 @@ mod queue_order_tests {
             agent: agent.into(),
         };
         (r, rx)
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn translation_batch_reserves_output_and_preserves_fallback_order() {
+        use super::take_translation_batch;
+        let (a, _ra) = req("a", 10);
+        let (b, _rb) = req("b", 12);
+        let (c, _rc) = req("c", 3);
+        let mut q = std::collections::VecDeque::from([a, b, c]);
+        assert!(take_translation_batch(&mut q, 3, 37).is_empty());
+        assert!(take_translation_batch(&mut q, 1, 100).is_empty());
+        q[1].prediction_tokens = Some(vec![1]);
+        assert!(take_translation_batch(&mut q, 3, 100).is_empty());
+        q[1].prediction_tokens = None;
+        let batch = take_translation_batch(&mut q, 3, 38);
+        assert_eq!(batch.iter().map(|r| r.agent.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(q[0].agent, "c");
     }
 
     #[test]

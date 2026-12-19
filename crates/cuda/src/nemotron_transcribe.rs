@@ -922,7 +922,7 @@ impl Nemotron35TranscribeCuda {
                             a0: (n_tok * top_k) as u32, a1: n_exp as u32,
                             ..Default::default()
                         };
-                        unsafe { self.kernels.launch("nt_moe_sort_csr", &LaunchConfig::new([1, 1, 1], [128, 1, 1], &self.stream), &mut csr)?; }
+                        unsafe { self.kernels.launch("nt_moe_sort_csr", &LaunchConfig::new([1, 1, 1], [256, 1, 1], &self.stream), &mut csr)?; }
                     }
 
                     // 2. Routed experts (`i_xq8`/`i_xds` already quantized by fused RMSNorm!)

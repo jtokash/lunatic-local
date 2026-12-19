@@ -1154,6 +1154,9 @@ mod tests {
         let host = mock_mac(16.0, 11.5);
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen35-4b" && e.status.runnable()));
+        let hy: Vec<_> = entries.iter().filter(|e| e.model.arch == "hunyuan-dense").collect();
+        assert_eq!(hy.len(), 2);
+        assert!(hy.iter().all(|e| e.status.runnable() && e.quant.hardware_ids == ["apple-silicon"]));
         assert!(entries.iter().any(|e| e.model.id == "flint-v1.1" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Asr && e.status.runnable()));
         assert!(!entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0"));

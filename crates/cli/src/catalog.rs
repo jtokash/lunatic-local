@@ -170,13 +170,6 @@ const BLACKWELL_HW: &[&str] = &[
     "nvidia-dgx-spark",
 ];
 
-const METAL_AND_VULKAN_HW: &[&str] = &[
-    "apple-silicon",
-    "amd-rdna-apu",
-    "amd-rdna-dgpu",
-    "intel-arc",
-];
-
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
@@ -576,6 +569,30 @@ pub const MODELS: &[ModelSpec] = &[
         ],
     },
     ModelSpec {
+        id: "hy-mt3-1.8b",
+        name: "Tencent Hy-MT3-1.8B",
+        kind: ModelKind::Llm,
+        arch: "hunyuan-dense",
+        params: "1.8B",
+        kv_bytes_per_tok: 32.0 * 4.0 * 128.0 * 4.0, // FP16 K and V
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.48,
+        replicated_weight_frac: 0.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Text translation via chat, native Metal, tied embeddings",
+        quants: &[
+            QuantEntry {
+                name: "Q4_K_M", weights_gib: 1.26, recommended: true, min_tp: 1,
+                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+            },
+            QuantEntry {
+                name: "Q8_0", weights_gib: 1.78, recommended: false, min_tp: 1,
+                hardware_ids: &["apple-silicon"], notes: "tencent/Hy-MT3-1.8B-GGUF",
+            },
+        ],
+    },
+    ModelSpec {
         id: "muse-glimmer-1.5-30b",
         name: "Muse Glimmer 1.5 30B",
         kind: ModelKind::Llm,
@@ -587,7 +604,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: false,
-        features: "Native Metal, mixed IQ2–4, K-quants and classic GGUF, SWA, optional DFlash-2 (greedy), text only",
+        features: "Native Metal & Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
@@ -613,10 +630,10 @@ pub const MODELS: &[ModelSpec] = &[
         QuantEntry {
             name: "Q4_K",
             weights_gib: 14.61,
-            recommended: false,
+            recommended: true,
             min_tp: 1,
-            hardware_ids: &["apple-silicon"],
-            notes: "Meta INT4 GGUF; full checkpoint unverified",
+            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu"],
+            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),
@@ -754,7 +771,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 22.5,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "default fast 4-bit with inline MTP",
             },
             QuantEntry {
@@ -762,7 +779,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 30.0,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "near-lossless 8-bit",
             },
         ],
@@ -786,7 +803,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 3.9,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "near-lossless 8-bit, fits all devices",
             },
             QuantEntry {
@@ -794,7 +811,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 2.6,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "compact 4-bit",
             },
         ],
@@ -818,7 +835,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 68.0,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "128+ GiB unified memory",
             },
             QuantEntry {
@@ -826,7 +843,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 62.0,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "compact 4-bit for 96+ GiB UMA",
             },
         ],
@@ -850,7 +867,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 4.8,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "fast calibrated decision scoring",
             },
             QuantEntry {
@@ -858,7 +875,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 8.4,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "highest Brier/accuracy 8-bit",
             },
         ],
