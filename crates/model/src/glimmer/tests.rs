@@ -8,9 +8,27 @@ fn upload<T: bytemuck::Pod>(gpu: &Gpu, data: &[T]) -> Result<Buf> {
     Ok(b)
 }
 
+// Hosted macOS VMs expose a virtual Metal device without simdgroup_matrix.
+// Only skip that capability mismatch; propagate all other initialization errors.
+fn hardware_gpu(device: Result<Gpu>) -> Result<Option<Gpu>> {
+    match device {
+        Err(err)
+            if err
+                .to_string()
+                .contains("Metal device lacks MTLGPUFamilyApple7") =>
+        {
+            eprintln!("Skipping Glimmer hardware test: {err}");
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
 #[test]
 fn streaming_drains_dependent_passes() -> Result<()> {
-    let gpu = Gpu::new_streaming(128 << 20)?;
+    let Some(gpu) = hardware_gpu(Gpu::new_streaming(128 << 20))? else {
+        return Ok(());
+    };
     let a = gpu.alloc(4096)?;
     let b = gpu.alloc(4096)?;
     let c = gpu.alloc(4096)?;
@@ -51,7 +69,9 @@ fn prefix_reuse_respects_ring_eviction() {
 
 #[test]
 fn mixed_formats_decode_prefill_and_softcap() -> Result<()> {
-    let gpu = Gpu::new()?;
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
     for ty in [
         0, 1, 2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 30,
     ] {
@@ -162,7 +182,9 @@ fn check_projection(gpu: &Gpu, ty: u32) -> Result<()> {
 
 #[test]
 fn verifier_argmax_matches_target_with_ties() -> Result<()> {
-    let gpu = Gpu::new()?;
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
     let vocab = 202048usize;
     let mut scores = vec![-4f32; vocab * 4];
     scores[5] = 3.;
@@ -184,7 +206,9 @@ fn verifier_argmax_matches_target_with_ties() -> Result<()> {
 
 #[test]
 fn assistant_bf16_and_dynamic_convolution() -> Result<()> {
-    let gpu = Gpu::new()?;
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
     let frame = upload(&gpu, &[0u32, 3])?;
     let weights = upload(&gpu, &vec![0x3f80u16; 256 * 64])?;
     let input = upload(&gpu, &vec![0.5f32; 256 * 8])?;
@@ -226,7 +250,9 @@ fn assistant_bf16_and_dynamic_convolution() -> Result<()> {
 
 #[test]
 fn causal_gqa_wrap_and_gate() -> Result<()> {
-    let gpu = Gpu::new()?;
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
     // Two queries straddling ring wrap; future and evicted slots must not leak.
     let (heads, kv, ring, window) = (32usize, 2usize, 10usize, 8usize);
     let mut cache = vec![0u16; ring * kv * 256];
