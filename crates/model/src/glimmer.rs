@@ -182,7 +182,7 @@ fn pipeline(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf]) -> Result<Pipe> {
         bufs,
         32,
         [
-            if matches!(ty, 11 | 16..=18 | 21..=22) {
+            if matches!(ty, 11 | 12 | 16..=18 | 21..=22) {
                 64
             } else {
                 128
@@ -196,7 +196,7 @@ fn pipeline(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf]) -> Result<Pipe> {
             256,
             256,
             32,
-            32,
+            if ty == 12 { 64 } else { 32 },
             256,
             32,
         ][op as usize],

@@ -110,7 +110,13 @@ To check a running local server, run `python3 scripts/glimmer_quality.py /tmp/pl
 
 #### Reproduce Glimmer Metal checks without downloading weights
 
-The optional fixture generator requires Python `gguf` and `numpy`. It writes a reduced-width 52-layer graph with synthetic weights and reference logits, not a chat model. The bandwidth probe measures one 6,656 × 19,968 projection, not generation speed.
+To isolate Q4_K performance on an idle Mac, run the following probe. It times both directions of the 6,656 × 19,968 feed-forward projections with synthetic weights. Compare `N=1` for greedy decode, `N=8/16` for short speculative blocks, and `N=32/64` for longer batches. Each result is the median of nine warmed samples of five dispatches each. GB/s counts encoded weight bytes per second, not measured DRAM traffic or end-to-end generation speed.
+
+```bash
+cargo test --release --locked --features metal -p model --lib q4_k_projection_bench -- --ignored --nocapture
+```
+
+The optional fixture generator requires Python `gguf` and `numpy`. It writes a reduced-width 52-layer graph with synthetic weights and reference logits, not a chat model.
 
 ```bash
 d=$(mktemp -d)

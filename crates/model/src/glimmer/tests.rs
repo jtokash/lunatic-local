@@ -120,10 +120,17 @@ fn check_projection(gpu: &Gpu, ty: u32) -> Result<()> {
         (5, 8, false),
         (8, 8, false),
         (13, 16, false),
+        (16, 16, false),
         (13, 32, false),
         (37, 64, false),
         (13, 1, true),
     ] {
+        // The vocabulary can be even but not divisible by the Q4_K kernel's
+        // four rows per SIMD group. Guard the two unused output positions.
+        let rows = if head && ty == 12 { m - 2 } else { m };
+        if rows < m {
+            gpu.write_buf(&out, bytemuck::cast_slice(&vec![f32::NAN; m]))?;
+        }
         let frame = upload(&gpu, &[0u32, n])?;
         let p = pipeline(
             &gpu,
@@ -139,7 +146,7 @@ fn check_projection(gpu: &Gpu, ty: u32) -> Result<()> {
         )?;
         let params = [
             k as u32,
-            m as u32,
+            rows as u32,
             head as u32,
             0,
             0,
@@ -151,7 +158,7 @@ fn check_projection(gpu: &Gpu, ty: u32) -> Result<()> {
             &[Item::Dispatch2(
                 &p,
                 bytemuck::cast_slice(&params),
-                m.div_ceil(match tile {
+                rows.div_ceil(match tile {
                     8 => 16,
                     16 => 32,
                     _ => tile.max(8) as usize,
@@ -163,8 +170,9 @@ fn check_projection(gpu: &Gpu, ty: u32) -> Result<()> {
         )?;
         let mut values = vec![0f32; 37 * m];
         gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut values))?;
+        assert!(values[rows..m].iter().all(|v| v.is_nan()));
         let mut row = vec![0f32; k];
-        for r in 0..m {
+        for r in 0..rows {
             quant::dequant_row(fmt, &bytes[r * len..(r + 1) * len], &mut row);
             for t in (if head { n as usize - 1 } else { 0 })..n as usize {
                 let dot: f32 = row.iter().zip(&inputs[t * k..]).map(|(a, b)| a * b).sum();
@@ -175,6 +183,56 @@ fn check_projection(gpu: &Gpu, ty: u32) -> Result<()> {
                     "GGML {ty} tile {tile} row {r} token {t}: {got} vs {expected}"
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+// Time real Glimmer FFN shapes without requiring the 15 GiB Q4_K checkpoint.
+// GB/s counts one read of the encoded weights, not measured DRAM traffic.
+#[test]
+#[ignore = "Metal projection microbenchmark; run on an idle Mac"]
+fn q4_k_projection_bench() -> Result<()> {
+    let gpu = Gpu::new()?;
+    for (k, m) in [(6656u32, 19968u32), (19968, 6656)] {
+        let bytes = k / 256 * 144 * m;
+        let mut data = vec![0u8; bytes as usize];
+        for (i, block) in data.chunks_exact_mut(144).enumerate() {
+            block[..4].copy_from_slice(&[0x8e, 0x0a, 0x19, 0x14]);
+            for (j, b) in block[4..].iter_mut().enumerate() {
+                *b = (i * 17 + j * 191) as u8;
+            }
+        }
+        let w = upload(&gpu, &data)?;
+        let x = upload(&gpu, &vec![0.25f32; (k * CHUNK) as usize])?;
+        let out = gpu.alloc(u64::from(m * CHUNK * 4))?;
+        let frame = gpu.alloc(8)?;
+        let make = |op| pipeline(&gpu, op, 12, &[&w, &x, &out, &frame]);
+        let step = Step {
+            pipe: make(0)?,
+            tiled: Some([make(12)?, make(10)?, make(5)?, make(6)?]),
+            params: [k, m, 0, 12, 0, 0, 0, 0],
+            op: 0,
+            barrier: true,
+        };
+        for n in [1, 8, 16, 32, 64] {
+            gpu.write_buf(&frame, bytemuck::cast_slice(&[0u32, n]))?;
+            let items: Vec<_> = (0..5).map(|_| step.item(n)).collect();
+            let run = || gpu.run_items(&items, 1).map(|s| s / items.len() as f64);
+            for _ in 0..5 {
+                run()?;
+            }
+            let mut times = [0.; 9];
+            for t in &mut times {
+                *t = run()?;
+            }
+            times.sort_by(f64::total_cmp);
+            let s = times[times.len() / 2];
+            eprintln!(
+                "Q4_K K={k} M={m} N={n}: {:.3} ms, {:.1} GB/s",
+                s * 1e3,
+                f64::from(bytes) / s * 1e-9
+            );
         }
     }
     Ok(())
