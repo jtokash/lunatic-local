@@ -66,14 +66,17 @@ kernels, native speculative decoding, and zero-bloat serving.
     [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md`](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md)).
   - **Vulkan (`--slots 2..53`):** Ragged INT8-WMMA multi-prompt prefill + lockstep multi-stream decode
     up to 53 concurrent GPU KV slots (`203.9 tok/s` aggregate on a 16-CU laptop iGPU).
-- **Vulkan XMX Vision (`mmproj`) across all vision-capable architectures (`Qwen4-35B-A3B`, `Qwen3.6-35B-A3B`, `Qwen3.5` 0.8B–35B, `Qwen3.6-27B`, `Qwen3.8-27B`, `Inkling-2-Mini`):**
-  Hardware Intel Xe2/Xe3 `8×16×16` XMX Cooperative Matrix ViT encoder (`vit_fa_xmx.comp` bidirectional
-  FlashAttention-2 + `vit_ops.comp` + `qwen4_mm.comp`, `76–222 ms` per image on Arc B390) supporting
-  both `qwen3vl` (3D interleaved M-RoPE + `ple_image_token_id`) and `inkling2v` (CLS + LayerScale +
-  2D RoPE + `token_embd_norm` bypass). Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf`
-  (or override via `--mmproj <path>` / `--no-mmproj`) and powers image inputs across `/v1/chat/completions`,
-  `/v1/messages`, `/v1/decisions` (`input_image`), and `/v1/systemone` (`assets`, `images[]`, and
-  bounding-box `box` questions — see
+- **Native Multimodal Vision (`mmproj`) across CUDA, Vulkan XMX/RDNA, and Metal 4 (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.6-35B-A3B`, `Qwen3.5` 0.8B–35B, `Qwen3.6-27B`, `Qwen3.8-27B`, `Inkling-2-Mini` GGUF & HF):**
+  Zero-`cuBLAS` native CUDA (`vit_ops.cu`: 3-stage XOR-swizzled `83.1 TFLOPS` FP32-acc `HMMA.16816` GEMMs,
+  `84.1 TFLOPS` bidirectional FlashAttention-2, GPU-native RGB8 packing & bilinear `pos_embd` interp, lazy VRAM
+  residency, CUDA Graphs — **`10.4–25.5 ms`** on `640×360` / **`26.9–42.8 ms`** on `768×768` on `1×` RTX 3090,
+  supporting `TP=1`, `TP=2`, and `PP × TP`), Intel Xe2/Xe3 `8×16×16` XMX Cooperative Matrix (`76–222 ms` on Arc B390),
+  AMD RDNA 3.5 Vulkan, and Apple Silicon Metal 4 ViT encoders supporting both `qwen3vl` (3D interleaved M-RoPE +
+  `ple_image_token_id`) and `inkling2v` (CLS + LayerScale + 2D RoPE + `token_embd_norm` bypass). Auto-discovers
+  sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` (or override via `--mmproj <path>` / `--no-mmproj`) and
+  powers image inputs across `/v1/chat/completions`, `/v1/messages`, `/v1/decisions` (`input_image`), and
+  `/v1/systemone` (`assets`, `images[]`, and bounding-box `box` questions — see
+  [`recipes/vision-mmproj-rtx3090.md`](recipes/vision-mmproj-rtx3090.md) and
   [`recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md`](recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
 - **Drop-in local HTTP server:** Single binary serving OpenAI `/v1/chat/completions`, `/v1/responses` (Responses
   API: stateless `input` items incl. `reasoning`/`function_call`/`function_call_output` replay, `instructions`,
@@ -486,6 +489,16 @@ Native zero-`cuBLAS` CUDA (`sm_86` + `sm_120a`) speech-to-text inference (`lunat
 | **Whisper Large v3 Turbo (0.81B)** | **`q4_1` / `q8_0`** | **729 / 1,058 MiB** | **60.03 / 63.40 ms** (**166.9× / 158.0×**) | **66.20 / 71.09 ms** (**387.9× / 361.3×**) | **`2.04 / 2.24 s`** (**239.1× / 218.5×** pooled); `q8_0`: **26/28 exact** vs `f16` (**2,850 tok/s** dec!) | [`whisper-v3-rtx3090.md`](recipes/whisper-v3/whisper-v3-rtx3090.md) |
 | **Whisper Large v3 (1.55B)** | **`q4_1` / `q8_0`** | **1.52 / 2.10 GiB** | **119.00 / 131.31 ms** (**84.2× / 76.3×**) | **161.09 / 193.63 ms** (**159.4× / 132.6×**) | **`5.97 / 6.69 s`** (**81.8× / 73.0×** pooled); `q8_0`: **27/28 exact** vs `f16` (**423 tok/s** dec!) | [`whisper-v3-rtx3090.md`](recipes/whisper-v3/whisper-v3-rtx3090.md) |
 | **Nemotron 3.5 Transcribe 30B-A4B** | **`IQ4_NL` + `F16` PEE** | **19.84 GiB** | **234.64 ms** (**42.7×**, DE→EN: **199.6 ms / 50.2×**) | **439.12 ms** (**58.5×**, **188 tok/s** dec!) | **`11.23 s`** (**43.5×** pooled, 40 langs + speech translation; 63L PEE enc in `8.3–16.6 ms`!) | [`nemotron-3.5-transcribe-rtx3090.md`](recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md) |
+
+### 7. Native Multimodal Vision (`mmproj`) on RTX 3090 (`sm_86`, Zero `cuBLAS`)
+
+Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` lazily (`0 MiB` VRAM until first image request) across `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Qwen3.5/3.6/3.8`, and `Inkling-2-Mini` (both GGUF & HF safetensors) on `TP=1`, `TP=2`, and `PP × TP`. 3-stage XOR-swizzled `83.1 TFLOPS` FP32-acc `HMMA.16816` GEMMs + `84.1 TFLOPS` bidirectional FlashAttention-2 + GPU-native RGB8 patch packing & bilinear `pos_embd` interpolation + exact 3D interleaved M-RoPE (`sections = [11, 11, 10, 0]`) + per-resolution CUDA Graphs (`STACK:0 LOCAL:0`, `0` `racecheck` hazards). See [`recipes/vision-mmproj-rtx3090.md`](recipes/vision-mmproj-rtx3090.md).
+
+| Vision Model (`1×` RTX 3090) | ViT Arch / VRAM | Cold Load | Encode `640×360` | Encode `768×768` | Live `/v1/chat/completions` | Live `/v1/decisions` & `/v1/systemone` (`choice` + `box`) |
+|---|---|---:|---:|---:|---|---|
+| **Qwen4-35B-A3B (`UD-IQ4_XS`)** | `Qwen3Vl` 27L (`944 MiB`) | **453 ms** | **24.38 ms** (`13.94 ms` GPU) | **39.96 ms** (`33.77 ms` GPU) | **308 ms** (**90 ms** TTFT, `176 t/s`) | Decisions **188 ms** (`1.000`/`0.998`); SystemOne **416 ms** (pixel-exact `box`!) |
+| **Qwen3.5-27B (`IQ4_XS`)** | `Qwen3Vl` 27L (`978 MiB`) | **469 ms** | **25.45 ms** (`14.21 ms` GPU) | **42.79 ms** (`34.42 ms` GPU) | **793 ms** (**228 ms** TTFT) | Decisions **458 ms** (`0.967`/`0.951`); SystemOne **1,118 ms** (`choice` + `box`) |
+| **Inkling-2-Mini (GGUF / HF)** | `Inkling2v` 23L (`692 MiB`) | **264–269 ms** | **10.40–10.46 ms** (`9.81 ms` GPU) | **26.86 ms** (`20.95 ms` GPU) | **322–395 ms** (**137–141 ms** TTFT) | Decisions **317–325 ms** (`1.000`/`1.000`); SystemOne **715–727 ms** (`choice` + `box`) |
 
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
 
