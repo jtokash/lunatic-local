@@ -119,6 +119,11 @@ fn main() -> Result<()> {
         .as_deref()
         .map(|s| s.split(',').filter_map(|p| p.trim().parse::<usize>().ok()).collect())
         .unwrap_or_default();
+    let maxctx_spec: Option<String> = parse_arg(&args, "--maxctx-bench");
+    let maxctx_lens: Vec<usize> = maxctx_spec
+        .as_deref()
+        .map(|s| s.split(',').filter_map(|p| p.trim().parse::<usize>().ok()).collect())
+        .unwrap_or_default();
     let temp: f32 = parse_arg(&args, "--temp").unwrap_or(0.0);
     let seed: u64 = parse_arg(&args, "--seed").unwrap_or(42);
     let runs: usize = parse_arg(&args, "--runs").unwrap_or(3);
@@ -130,9 +135,11 @@ fn main() -> Result<()> {
         .with_context(|| format!("load Tekken tokenizer from {}", model_dir.display()))?;
 
     let max_agentic = agentic_lens.iter().copied().max().unwrap_or(0);
+    let max_mc = maxctx_lens.iter().copied().max().unwrap_or(0);
     let eff_ctx = niah_len
         .map_or(ctx, |n| ctx.max(n + n_gen + 256))
-        .max(if max_agentic > 0 { max_agentic + 2 * n_gen + 1024 } else { 0 });
+        .max(if max_agentic > 0 { max_agentic + 2 * n_gen + 1024 } else { 0 })
+        .max(max_mc);
     let t_load = Instant::now();
     let opts = CudaOpts::fast(!no_draft);
     let mut runner = NemoChonkCuda::open_with_device(&model_dir, eff_ctx, chunk, opts, devices.as_deref())?;
@@ -140,16 +147,61 @@ fn main() -> Result<()> {
         runner.set_mtp_depth(Some(nd));
     }
     let load_s = t_load.elapsed().as_secs_f64();
+    let (used_vram, tot_vram) = runner.vram_used_and_total_bytes().unwrap_or((0, 0));
     println!(
-        "NemoChonkCuda loaded in {:.2}s | dev={} ({}) | weights={:.2} GiB | ctx={} | chunk={} | draft={}",
+        "NemoChonkCuda loaded in {:.2}s | dev={} ({}) | weights={:.2} GiB | vram={:.2}/{:.2} GiB | ctx={} | chunk={} | draft={}",
         load_s,
         runner.device_name(),
         runner.sm().arch_name(),
         runner.weights_vram_bytes() as f64 / (1u64 << 30) as f64,
+        used_vram as f64 / (1u64 << 30) as f64,
+        tot_vram as f64 / (1u64 << 30) as f64,
         runner.slot_ctx_cap(),
         chunk,
         if runner.has_draft() { "mtp-depth3" } else { "none" },
     );
+
+    if !maxctx_lens.is_empty() {
+        let gen_len = n_gen.max(32);
+        let tail = tok.encode("\n[TOOL_RESULTS]{\"status\":\"ok\",\"lsn\":42}[/TOOL_RESULTS][INST]Write a concise Rust binary_search function over &[i32].[/INST][THINK][/THINK]")?;
+        let seed_tok = *tail.first().unwrap_or(&32);
+        for &target_mc in &maxctx_lens {
+            let cap = runner.slot_ctx_cap();
+            let active_base = target_mc.min(cap.saturating_sub(tail.len() + gen_len + 16));
+            let mut prompt = runner.seed_synthetic_active_context(active_base, seed_tok)?;
+            prompt.extend_from_slice(&tail);
+            let total_prompt = prompt.len();
+
+            let mut out_mtp = Vec::with_capacity(gen_len);
+            let st = runner.generate_stream(&prompt, gen_len, None, &mut |t| {
+                out_mtp.push(t);
+                true
+            })?;
+            let dec_s = (st.draft_secs + st.verify_secs).max(1e-9);
+            let mtp_rate = out_mtp.len().saturating_sub(1) as f64 / dec_s;
+            let acc_rnd = if st.rounds > 0 {
+                (st.accepted + st.rounds) as f64 / st.rounds as f64
+            } else {
+                1.0
+            };
+            println!(
+                "MAXCTX target={} (active_pos={}..{}): cached={} ({:.3}%) | APPEND_HIT_TTFT={:.1} ms (delta={} tok) | MTP_DECODE={:.1} tok/s ({:.2} tok/verify, draft={:.2}ms verify={:.2}ms) | sha256={}",
+                target_mc,
+                total_prompt,
+                total_prompt + out_mtp.len(),
+                st.cached_tokens,
+                100.0 * st.cached_tokens as f64 / total_prompt as f64,
+                st.prefill_secs * 1e3,
+                total_prompt - st.cached_tokens,
+                mtp_rate,
+                acc_rnd,
+                if st.rounds > 0 { st.draft_secs * 1e3 / st.rounds as f64 } else { 0.0 },
+                if st.rounds > 0 { st.verify_secs * 1e3 / st.rounds as f64 } else { 0.0 },
+                &sha256_tokens(&out_mtp)[..16],
+            );
+        }
+        return Ok(());
+    }
 
     // 1. Optional `--pp <N>` prefill benchmark
     if let Some(pp_len) = pp {

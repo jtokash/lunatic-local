@@ -1469,6 +1469,213 @@ LF_DEV uint32_t nc_float_to_ord_u32(float f) {
     return lf_f32_mono_key(f);
 }
 
+LF_DEV uint16_t nc_float_to_ord_u16(float x) {
+    if (x == 0.0f) x = 0.0f;
+    bf16_t bf = lf_f32_to_bf16(x);
+    uint16_t b = *(const uint16_t*)(&bf);
+    return (b & 0x8000u) ? (uint16_t)(~b) : (uint16_t)(b | 0x8000u);
+}
+
+extern "C" __global__ void __launch_bounds__(128) nc_dsa_indexer_scores_u16(NcDsaIndexerScoreArgs a) {
+    int m = (int)blockIdx.y;
+    if (m >= a.num_tokens) return;
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int max_causal = base + m;
+    int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+
+    __shared__ float sm_q[4 * 128];
+    __shared__ float sm_w[4];
+
+    int H = a.dsa_n_heads;
+    int D = a.dsa_head_dim;
+    const uint8_t* q_base = a.iq_fp8 + (int64_t)m * (H * D);
+    for (int i = (int)threadIdx.x; i < H * D; i += (int)blockDim.x) {
+        sm_q[i] = lf_e4m3_to_f32(q_base[i]);
+    }
+    if ((int)threadIdx.x < H) {
+        sm_w[threadIdx.x] = a.iw_scaled[(int64_t)m * H + threadIdx.x];
+    }
+    __syncthreads();
+
+    uint16_t* dst = (uint16_t*)a.scores_out;
+    if (s >= a.max_seq_kv) return;
+    if (s > max_causal) {
+        dst[(int64_t)m * a.max_seq_kv + s] = 0x007Fu;
+        return;
+    }
+
+    const uint8_t* k_row = a.idx_cache + (int64_t)s * (D + 4);
+    float ks = *(const float*)(k_row + D);
+    float total = 0.0f;
+    for (int h = 0; h < H; ++h) {
+        float dot = 0.0f;
+        for (int c = 0; c < D; ++c) {
+            dot = fmaf(sm_q[h * D + c], lf_e4m3_to_f32(k_row[c]), dot);
+        }
+        total += sm_w[h] * fmaxf(dot, 0.0f);
+    }
+    dst[(int64_t)m * a.max_seq_kv + s] = nc_float_to_ord_u16(ks * total);
+}
+
+// `128`-key (`4 x 32`-key subtile) `QMMA.SF.16832` FP8 Tensor-Core DSA Indexer for ALL `m >= 1` (decode AND prefill!),
+// writing `BF16`-ordered `uint16_t` (`ord16`) scores (`-50%` score bandwidth & `32x` smaller `1M`-context VRAM buffer!):
+//   - Register-caches `ra[4][4]` (`sm_q`) once across `128` keys (`0` shared-memory `sm_q` loads inside the key loop!)
+//   - Streams `idx_cache` (`138.4 MiB @ 1M`) ONCE across all `1..4` MTP verify tokens with `100%` coalesced 128-byte loads!
+extern "C" __global__ void __launch_bounds__(128) nc_dsa_indexer_scores_tc_u16(NcDsaIndexerScoreArgs a) {
+    int s_base_128 = (int)blockIdx.x * 128;
+    int m_base = (int)blockIdx.y * 4;
+    if (s_base_128 >= a.max_seq_kv || m_base >= a.num_tokens) return;
+
+    lf_pdl_wait();
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int valid_q = a.num_tokens - m_base;
+    if (valid_q > 4) valid_q = 4;
+    int max_causal_cta = base + m_base + valid_q - 1;
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    uint16_t* scores_u16 = (uint16_t*)a.scores_out;
+
+    if (s_base_128 > max_causal_cta) {
+        for (int q = 0; q < valid_q; ++q) {
+            int s = s_base_128 + tid;
+            if (s < a.max_seq_kv) {
+                scores_u16[(int64_t)(m_base + q) * a.max_seq_kv + s] = 0x007Fu;
+            }
+        }
+        lf_pdl_launch();
+        return;
+    }
+
+    __shared__ __align__(16) uint8_t sm_q[16][128];
+    __shared__ __align__(16) uint8_t sm_k[32][128];
+    __shared__ float sm_w[4][4];
+    __shared__ float sm_ks[32];
+
+    for (int idx = tid; idx < 16 * 32; idx += 128) {
+        int r = idx >> 5;
+        int c4 = (idx & 31) * 4;
+        int t_loc = r >> 2;
+        int hh = r & 3;
+        uint32_t v = 0u;
+        if (t_loc < valid_q) {
+            v = *(const uint32_t*)(a.iq_fp8 + ((int64_t)(m_base + t_loc) * 4 + hh) * 128 + c4);
+        }
+        *(uint32_t*)(&sm_q[r][c4]) = v;
+    }
+    if (tid < 16) {
+        int t_loc = tid >> 2;
+        int hh = tid & 3;
+        sm_w[t_loc][hh] = (t_loc < valid_q) ? a.iw_scaled[(int64_t)(m_base + t_loc) * 4 + hh] : 0.0f;
+    }
+    __syncthreads();
+
+    int n_off = wid * 8;
+    int g = lane >> 2;
+    int t0 = lane & 3;
+    int t_lo = g >> 2;
+    int t_hi = t_lo + 2;
+    int hh = g & 3;
+    float wl = sm_w[t_lo][hh];
+    float wh = sm_w[t_hi][hh];
+
+    uint32_t ra[4][4];
+#pragma unroll
+    for (int kb = 0; kb < 4; ++kb) {
+        ra[kb][0] = *(const uint32_t*)(&sm_q[g][kb * 32 + t0 * 4]);
+        ra[kb][1] = *(const uint32_t*)(&sm_q[g + 8][kb * 32 + t0 * 4]);
+        ra[kb][2] = *(const uint32_t*)(&sm_q[g][kb * 32 + 16 + t0 * 4]);
+        ra[kb][3] = *(const uint32_t*)(&sm_q[g + 8][kb * 32 + 16 + t0 * 4]);
+    }
+
+    for (int sub = 0; sub < 4; ++sub) {
+        int s_base = s_base_128 + sub * 32;
+        if (s_base >= a.max_seq_kv) break;
+        if (s_base > max_causal_cta) {
+            if (wid < valid_q) {
+                int s = s_base + lane;
+                if (s < a.max_seq_kv) {
+                    scores_u16[(int64_t)(m_base + wid) * a.max_seq_kv + s] = 0x007Fu;
+                }
+            }
+            continue;
+        }
+
+        for (int idx = tid; idx < 32 * 32; idx += 128) {
+            int kr = idx >> 5;
+            int c4 = (idx & 31) * 4;
+            int s = s_base + kr;
+            uint32_t v = 0u;
+            if (s <= max_causal_cta && s < a.max_seq_kv) {
+                v = *(const uint32_t*)(a.idx_cache + (int64_t)s * 132 + c4);
+            }
+            *(uint32_t*)(&sm_k[kr][c4]) = v;
+        }
+        if (tid < 32) {
+            int s = s_base + tid;
+            sm_ks[tid] = (s <= max_causal_cta && s < a.max_seq_kv)
+                ? *(const float*)(a.idx_cache + (int64_t)s * 132 + 128)
+                : 0.0f;
+        }
+        __syncthreads();
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            uint32_t rb[2];
+            rb[0] = *(const uint32_t*)(&sm_k[n_off + g][kb * 32 + t0 * 4]);
+            rb[1] = *(const uint32_t*)(&sm_k[n_off + g][kb * 32 + 16 + t0 * 4]);
+            ink2_mma_mxfp8_m16n8k32(d, ra[kb], rb, 127u, 127u);
+        }
+
+        float v00 = wl * fmaxf(d[0], 0.0f);
+        float v01 = wl * fmaxf(d[1], 0.0f);
+        float v10 = wh * fmaxf(d[2], 0.0f);
+        float v11 = wh * fmaxf(d[3], 0.0f);
+        v00 += __shfl_xor_sync(0xffffffffu, v00, 4);
+        v00 += __shfl_xor_sync(0xffffffffu, v00, 8);
+        v01 += __shfl_xor_sync(0xffffffffu, v01, 4);
+        v01 += __shfl_xor_sync(0xffffffffu, v01, 8);
+        v10 += __shfl_xor_sync(0xffffffffu, v10, 4);
+        v10 += __shfl_xor_sync(0xffffffffu, v10, 8);
+        v11 += __shfl_xor_sync(0xffffffffu, v11, 4);
+        v11 += __shfl_xor_sync(0xffffffffu, v11, 8);
+
+        if (hh == 0) {
+            int k0 = n_off + 2 * t0;
+            int k1 = k0 + 1;
+            int s0 = s_base + k0;
+            int s1 = s_base + k1;
+            float ks0 = sm_ks[k0];
+            float ks1 = sm_ks[k1];
+            if (t_lo < valid_q) {
+                int max_c = base + m_base + t_lo;
+                if (s0 < a.max_seq_kv) {
+                    scores_u16[(int64_t)(m_base + t_lo) * a.max_seq_kv + s0] =
+                        (s0 <= max_c) ? nc_float_to_ord_u16(v00 * ks0) : 0x007Fu;
+                }
+                if (s1 < a.max_seq_kv) {
+                    scores_u16[(int64_t)(m_base + t_lo) * a.max_seq_kv + s1] =
+                        (s1 <= max_c) ? nc_float_to_ord_u16(v01 * ks1) : 0x007Fu;
+                }
+            }
+            if (t_hi < valid_q) {
+                int max_c = base + m_base + t_hi;
+                if (s0 < a.max_seq_kv) {
+                    scores_u16[(int64_t)(m_base + t_hi) * a.max_seq_kv + s0] =
+                        (s0 <= max_c) ? nc_float_to_ord_u16(v10 * ks0) : 0x007Fu;
+                }
+                if (s1 < a.max_seq_kv) {
+                    scores_u16[(int64_t)(m_base + t_hi) * a.max_seq_kv + s1] =
+                        (s1 <= max_c) ? nc_float_to_ord_u16(v11 * ks1) : 0x007Fu;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    lf_pdl_launch();
+}
+
 // Exact O(N) 4-pass 8-bit MSB radix threshold top-k selector (`1..1M` context, 0 workspace, deterministic tie-break).
 extern "C" __global__ void __launch_bounds__(256) nc_dsa_topk_select(NcDsaTopkArgs a) {
     int m = (int)blockIdx.x;
@@ -1862,6 +2069,431 @@ extern "C" __global__ void __launch_bounds__(256) nc_dsa_topk_par_finish(NcDsaTo
                 __syncthreads();
             }
         }
+    }
+}
+
+// 2-Pass (`6 B/key` instead of `24 B/key` -> `4x` less DRAM/L2 traffic!) `uint4`-vectorized `ord16` Top-K selector!
+extern "C" __global__ void __launch_bounds__(256) nc_dsa_topk_select_u16(NcDsaTopkArgs a) {
+    int m = (int)blockIdx.x;
+    if (m >= a.num_tokens) return;
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int valid_len = base + m + 1;
+    int32_t* dst = a.topk_out + (int64_t)m * a.topk;
+    int tid = (int)threadIdx.x;
+
+    if (valid_len <= a.topk) {
+        for (int i = tid; i < a.topk; i += 256) {
+            dst[i] = (i < valid_len) ? i : -1;
+        }
+        return;
+    }
+
+    const uint16_t* sc = (const uint16_t*)a.scores + (int64_t)m * a.score_stride;
+    __shared__ int sm_hist[256];
+    __shared__ uint16_t sm_prefix;
+    __shared__ int sm_rem_k;
+    __shared__ int sm_write_cnt;
+
+    if (tid == 0) {
+        sm_prefix = 0u;
+        sm_rem_k = a.topk;
+    }
+    __syncthreads();
+
+    int vec_len = (((uintptr_t)sc & 15u) == 0u) ? (valid_len & ~7) : 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        sm_hist[tid] = 0;
+        __syncthreads();
+
+        int shift = 8 - pass * 8;
+        uint16_t mask = (pass == 0) ? 0u : 0xFF00u;
+        uint16_t want = sm_prefix;
+
+        for (int i = tid * 8; i < vec_len; i += 256 * 8) {
+            uint4 v = *(const uint4*)(sc + i);
+            const uint16_t* u = (const uint16_t*)&v;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                uint16_t ord = u[k];
+                if ((ord & mask) == want) {
+                    atomicAdd(&sm_hist[(ord >> shift) & 0xFFu], 1);
+                }
+            }
+        }
+        for (int i = vec_len + tid; i < valid_len; i += 256) {
+            uint16_t ord = sc[i];
+            if ((ord & mask) == want) {
+                atomicAdd(&sm_hist[(ord >> shift) & 0xFFu], 1);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = sm_rem_k;
+            uint16_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                int c = sm_hist[b];
+                if (c >= rem) {
+                    chosen = (uint16_t)b;
+                    break;
+                }
+                rem -= c;
+            }
+            sm_prefix |= (uint16_t)(chosen << shift);
+            sm_rem_k = rem;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) sm_write_cnt = 0;
+    __syncthreads();
+    uint16_t thresh = sm_prefix;
+    for (int i = tid * 8; i < vec_len; i += 256 * 8) {
+        uint4 v = *(const uint4*)(sc + i);
+        const uint16_t* u = (const uint16_t*)&v;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            if (u[k] > thresh) {
+                int pos = atomicAdd(&sm_write_cnt, 1);
+                if (pos < a.topk) dst[pos] = i + k;
+            }
+        }
+    }
+    for (int i = vec_len + tid; i < valid_len; i += 256) {
+        if (sc[i] > thresh) {
+            int pos = atomicAdd(&sm_write_cnt, 1);
+            if (pos < a.topk) dst[pos] = i;
+        }
+    }
+    __syncthreads();
+
+    if (sm_write_cnt < a.topk) {
+        for (int base_i = 0; base_i < valid_len && sm_write_cnt < a.topk; base_i += 256) {
+            int i = base_i + tid;
+            bool match = (i < valid_len) && (sc[i] == thresh);
+            unsigned mask_w = __ballot_sync(0xffffffffu, match);
+            int wid = tid >> 5;
+            int lane = tid & 31;
+            if (lane == 0) sm_hist[wid] = __popc(mask_w);
+            __syncthreads();
+            if (tid == 0) {
+                int run = sm_write_cnt;
+                for (int w = 0; w < 8; ++w) {
+                    int c = sm_hist[w];
+                    sm_hist[w] = run;
+                    run += c;
+                }
+                sm_write_cnt = run;
+            }
+            __syncthreads();
+            if (match) {
+                int pos = sm_hist[wid] + __popc(mask_w & ((1u << lane) - 1u));
+                if (pos < a.topk) dst[pos] = i;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Zero-overflow contiguous `64`-SM `uint4`-vectorized `ord16` (`1..1,048,576` context) Parallel Top-K:
+//   1. `nc_dsa_topk_par_u16_hist` (`grid = [64, M, 1]`): contiguous `uint4` (`8` scores/load) 16-bit histogram
+//   2. `nc_dsa_topk_par_u16_pick` (`grid = [M, 1, 1]`): exact `chosen_b16`, `rem_ties`, and `strict_total`
+//   3. `nc_dsa_topk_par_u16_emit` (`grid = [64, M, 1]`): emits `ord16 > chosen_b16`, self-resets `hist16`, & counts per-CTA ties
+//   4. `nc_dsa_topk_par_u16_ties` (`grid = [64, M, 1]`): parallel 64-SM prefix-ranked ascending-index tie emission (`0` overflow!)
+extern "C" __global__ void __launch_bounds__(256) nc_dsa_topk_par_u16_hist(NcDsaTopkParArgs a) {
+    int m = (int)blockIdx.y;
+    if (m >= a.num_tokens) return;
+    lf_pdl_wait();
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int valid_len = base + m + 1;
+    if (valid_len <= a.topk) {
+        lf_pdl_launch();
+        return;
+    }
+
+    int c = (int)blockIdx.x;
+    int chunk = (((valid_len + 63) >> 6) + 7) & ~7;
+    int start_c = c * chunk;
+    if (start_c > valid_len) start_c = valid_len;
+    int end_c = start_c + chunk;
+    if (end_c > valid_len) end_c = valid_len;
+
+    const uint16_t* sc = (const uint16_t*)a.scores + (int64_t)m * a.score_stride;
+    uint32_t* h16 = a.hist16 + (int64_t)m * 65536;
+    int tid = (int)threadIdx.x;
+    int vec_end = (((uintptr_t)(sc + start_c) & 15u) == 0u)
+        ? (start_c + ((end_c - start_c) & ~7))
+        : start_c;
+
+    for (int i = start_c + tid * 8; i < vec_end; i += 256 * 8) {
+        uint4 v = *(const uint4*)(sc + i);
+        const uint16_t* u = (const uint16_t*)&v;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            atomicAdd(&h16[u[k]], 1u);
+        }
+    }
+    for (int i = vec_end + tid; i < end_c; i += 256) {
+        atomicAdd(&h16[sc[i]], 1u);
+    }
+    lf_pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(256) nc_dsa_topk_par_u16_pick(NcDsaTopkParArgs a) {
+    int m = (int)blockIdx.x;
+    if (m >= a.num_tokens) return;
+    lf_pdl_wait();
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int valid_len = base + m + 1;
+    int tid = (int)threadIdx.x;
+    int32_t* st = a.b16_state + m * 4;
+    if (valid_len <= a.topk) {
+        int32_t* dst = a.topk_out + (int64_t)m * a.topk;
+        for (int i = tid; i < a.topk; i += 256) {
+            dst[i] = (i < valid_len) ? i : -1;
+        }
+        if (tid < 4) st[tid] = 0;
+        lf_pdl_launch();
+        return;
+    }
+
+    const uint32_t* h16 = a.hist16 + (int64_t)m * 65536;
+    __shared__ uint32_t sm_super[256];
+    __shared__ int sm_sb;
+    __shared__ int sm_rem;
+
+    uint32_t ssum = 0u;
+    int b0 = tid * 256;
+    for (int j = 0; j < 256; ++j) {
+        ssum += h16[b0 + j];
+    }
+    sm_super[tid] = ssum;
+    __syncthreads();
+
+    if (tid == 0) {
+        int rem = a.topk;
+        int chosen_sb = 0;
+        for (int sb = 255; sb >= 0; --sb) {
+            int c = (int)sm_super[sb];
+            if (c >= rem) {
+                chosen_sb = sb;
+                break;
+            }
+            rem -= c;
+        }
+        sm_sb = chosen_sb;
+        sm_rem = rem;
+    }
+    __syncthreads();
+
+    sm_super[tid] = h16[sm_sb * 256 + tid];
+    __syncthreads();
+
+    if (tid == 0) {
+        int rem = sm_rem;
+        int chosen_sub = 0;
+        for (int sub = 255; sub >= 0; --sub) {
+            int c = (int)sm_super[sub];
+            if (c >= rem) {
+                chosen_sub = sub;
+                break;
+            }
+            rem -= c;
+        }
+        st[0] = sm_sb * 256 + chosen_sub; // chosen_b16
+        st[1] = 0;                         // atomic write counter for `ord16 > chosen_b16`
+        st[2] = rem;                       // exact number of ties needed from `chosen_b16`
+        st[3] = a.topk - rem;              // exact count of `ord16 > chosen_b16`
+    }
+    lf_pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(256) nc_dsa_topk_par_u16_emit(NcDsaTopkParArgs a) {
+    int m = (int)blockIdx.y;
+    if (m >= a.num_tokens) return;
+    lf_pdl_wait();
+    int c = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    uint32_t* h16 = a.hist16 + (int64_t)m * 65536;
+
+    // Self-reset `hist16` slice `[c*1024 .. (c+1)*1024)` in L2 for zero-memset CUDA Graph replay!
+    for (int b = c * 1024 + tid; b < (c + 1) * 1024; b += 256) {
+        if (h16[b] != 0u) h16[b] = 0u;
+    }
+
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int valid_len = base + m + 1;
+    int32_t* cta_ties_out = (int32_t*)a.tie_ords + m * 64;
+    if (valid_len <= a.topk) {
+        if (tid == 0) cta_ties_out[c] = 0;
+        lf_pdl_launch();
+        return;
+    }
+
+    int chunk = (((valid_len + 63) >> 6) + 7) & ~7;
+    int start_c = c * chunk;
+    if (start_c > valid_len) start_c = valid_len;
+    int end_c = start_c + chunk;
+    if (end_c > valid_len) end_c = valid_len;
+
+    const uint16_t* sc = (const uint16_t*)a.scores + (int64_t)m * a.score_stride;
+    int32_t* st = a.b16_state + m * 4;
+    int32_t* dst = a.topk_out + (int64_t)m * a.topk;
+    uint16_t chosen = (uint16_t)st[0];
+    int vec_end = (((uintptr_t)(sc + start_c) & 15u) == 0u)
+        ? (start_c + ((end_c - start_c) & ~7))
+        : start_c;
+    int my_ties = 0;
+
+    for (int i = start_c + tid * 8; i < vec_end; i += 256 * 8) {
+        uint4 v = *(const uint4*)(sc + i);
+        const uint16_t* u = (const uint16_t*)&v;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            uint16_t ord = u[k];
+            if (ord > chosen) {
+                int pos = atomicAdd(&st[1], 1);
+                if (pos < a.topk) dst[pos] = i + k;
+            } else if (ord == chosen) {
+                my_ties += 1;
+            }
+        }
+    }
+    for (int i = vec_end + tid; i < end_c; i += 256) {
+        uint16_t ord = sc[i];
+        if (ord > chosen) {
+            int pos = atomicAdd(&st[1], 1);
+            if (pos < a.topk) dst[pos] = i;
+        } else if (ord == chosen) {
+            my_ties += 1;
+        }
+    }
+
+    __shared__ float sm_red[8];
+    int cta_tot_ties = (int)nc_block_reduce_sum((float)my_ties, sm_red, 8);
+    if (tid == 0) {
+        cta_ties_out[c] = cta_tot_ties;
+    }
+    lf_pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(256) nc_dsa_topk_par_u16_ties(NcDsaTopkParArgs a) {
+    int m = (int)blockIdx.y;
+    if (m >= a.num_tokens) return;
+    lf_pdl_wait();
+    int base = a.pos_ptr ? a.pos_ptr[0] : a.base_pos;
+    int valid_len = base + m + 1;
+    if (valid_len <= a.topk) {
+        lf_pdl_launch();
+        return;
+    }
+
+    const int32_t* st = a.b16_state + m * 4;
+    int rem = st[2];
+    if (rem <= 0) {
+        lf_pdl_launch();
+        return;
+    }
+
+    int c = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    const int32_t* cta_ties = (const int32_t*)a.tie_ords + m * 64;
+    __shared__ int sm_prefix;
+    __shared__ int sm_take;
+    __shared__ int sm_written;
+    __shared__ int sm_hist[8];
+
+    if (tid == 0) {
+        int pref = 0;
+        for (int p = 0; p < c; ++p) pref += cta_ties[p];
+        int my_cnt = cta_ties[c];
+        int take = 0;
+        if (pref < rem && my_cnt > 0) {
+            take = rem - pref;
+            if (take > my_cnt) take = my_cnt;
+        }
+        sm_prefix = st[3] + pref;
+        sm_take = take;
+        sm_written = 0;
+    }
+    __syncthreads();
+
+    int take = sm_take;
+    if (take <= 0) {
+        lf_pdl_launch();
+        return;
+    }
+
+    int chunk = (((valid_len + 63) >> 6) + 7) & ~7;
+    int start_c = c * chunk;
+    if (start_c > valid_len) start_c = valid_len;
+    int end_c = start_c + chunk;
+    if (end_c > valid_len) end_c = valid_len;
+
+    const uint16_t* sc = (const uint16_t*)a.scores + (int64_t)m * a.score_stride;
+    int32_t* dst = a.topk_out + (int64_t)m * a.topk;
+    uint16_t chosen = (uint16_t)st[0];
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    for (int base_i = start_c; base_i < end_c && sm_written < take; base_i += 256) {
+        int i = base_i + tid;
+        bool match = (i < end_c) && (sc[i] == chosen);
+        unsigned mask_w = __ballot_sync(0xffffffffu, match);
+        if (lane == 0) sm_hist[wid] = __popc(mask_w);
+        __syncthreads();
+        if (tid == 0) {
+            int run = sm_written;
+            for (int w = 0; w < 8; ++w) {
+                int wc = sm_hist[w];
+                sm_hist[w] = run;
+                run += wc;
+            }
+            sm_written = run;
+        }
+        __syncthreads();
+        if (match) {
+            int local_pos = sm_hist[wid] + __popc(mask_w & ((1u << lane) - 1u));
+            if (local_pos < take) {
+                dst[sm_prefix + local_pos] = i;
+            }
+        }
+        __syncthreads();
+    }
+    lf_pdl_launch();
+}
+
+// Fast GPU synthetic DSA KV (`528 B` `fp8_ds_mla` or `512 B` `bf16`) + Indexer (`132 B` `fp8`) cache seeder
+// for benchmarking active `128K -> 256K -> 512K -> 1,048,576` (`1M`) context decode & warm append-hit TTFT!
+extern "C" __global__ void __launch_bounds__(128) nc_seed_synthetic_dsa_cache(NcDsaKvWriteArgs a) {
+    int s = (int)blockIdx.x;
+    if (s >= a.num_tokens) return;
+    int tid = (int)threadIdx.x;
+
+    uint8_t* idx_row = a.idx_cache + (int64_t)s * 132;
+    uint32_t h = (uint32_t)(s * 2654435761u) ^ (uint32_t)(tid * 2246822519u);
+    // Valid E4M3 codes (exponent 5..8 -> normal finite values, never NaN `0x7F`/`0xFF`)
+    idx_row[tid] = (uint8_t)((0x30u + (h & 0x1Fu)) | ((h >> 8) & 0x80u));
+    if (tid == 0) {
+        *(float*)(idx_row + 128) = 0.0625f;
+    }
+
+    if (a.fp8_kv_cache) {
+        uint8_t* kv_row = (uint8_t*)a.kv_cache + (int64_t)s * 528;
+        kv_row[tid] = (uint8_t)(0x30u + ((h >> 3) & 0x1Fu));
+        kv_row[128 + tid] = (uint8_t)(0x30u + ((h >> 7) & 0x1Fu));
+        kv_row[256 + tid] = (uint8_t)(0x30u + ((h >> 11) & 0x1Fu));
+        kv_row[384 + tid] = (uint8_t)(0x30u + ((h >> 15) & 0x1Fu));
+        if (tid < 4) {
+            ((float*)(kv_row + 512))[tid] = 0.0625f;
+        }
+    } else {
+        bf16_t* kv_row = (bf16_t*)a.kv_cache + (int64_t)s * 512;
+        float v = ((int)(h & 63u) - 32) * 0.015625f;
+        kv_row[tid] = lf_f32_to_bf16(v);
+        kv_row[128 + tid] = lf_f32_to_bf16(-v);
+        kv_row[256 + tid] = lf_f32_to_bf16(v * 0.5f);
+        kv_row[384 + tid] = lf_f32_to_bf16(-v * 0.5f);
     }
 }
 

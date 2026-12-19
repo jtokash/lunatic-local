@@ -313,5 +313,34 @@ fn nemochonk_agentic_multiturn_append_lcp_snapback_and_5gram_context_burst_are_b
         true
     })?;
     assert_eq!(g2_warm, g2_cold, "post-[/THINK] mutated tool_call_id warm hit diverged from cold!");
+
+    // 6. Strip-mined multi-strip (`m = 160 > DSA_SCORE_STRIP_M = 128`) prefill & `seed_synthetic_active_context` parity:
+    let mut big_runner = NemoChonkCuda::open(dir.path(), 512, 192, CudaOpts::fast(true))?;
+    let long_prompt: Vec<u32> = (0..160).map(|i| 1 + ((i * 7 + 3) % 60) as u32).collect();
+    let mut out_mtp_strip = Vec::new();
+    big_runner.generate_stream(&long_prompt, 8, None, &mut |t| {
+        out_mtp_strip.push(t);
+        true
+    })?;
+    big_runner.set_mtp_depth(Some(0));
+    big_runner.clear_prefix_cache();
+    big_runner.reset()?;
+    let mut out_m1_strip = Vec::new();
+    big_runner.generate_stream(&long_prompt, 8, None, &mut |t| {
+        out_m1_strip.push(t);
+        true
+    })?;
+    assert_eq!(out_mtp_strip, out_m1_strip, "multi-strip (m=160 > 128) prefill + MTP diverged from M=1!");
+
+    big_runner.set_mtp_depth(None);
+    let mut seeded = big_runner.seed_synthetic_active_context(320, 21)?;
+    seeded.extend_from_slice(&[22, 23, 24, 25]);
+    let mut out_seeded_mtp = Vec::new();
+    let st_seed = big_runner.generate_stream(&seeded, 6, None, &mut |t| {
+        out_seeded_mtp.push(t);
+        true
+    })?;
+    assert_eq!(st_seed.cached_tokens, 320);
+    assert_eq!(out_seeded_mtp.len(), 6);
     Ok(())
 }

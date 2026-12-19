@@ -1471,3 +1471,182 @@ fn tc16_mqa_prequant_moe_64_and_8slice_prepped_gdp_match_oracle() -> Result<()> 
     assert_eq!(got_gc, want_c, "GPU nc_bf16_qscale_to_mxfp8 E4M3 codes mismatch!");
     Ok(())
 }
+
+#[test]
+fn u16_128key_tc_indexer_and_zero_overflow_64sm_u16_topk_match_oracle() -> Result<()> {
+    let Some(h) = maybe_gpu() else { return Ok(()) };
+
+    fn f32_to_ord16(mut x: f32) -> u16 {
+        if x == 0.0 {
+            x = 0.0;
+        }
+        let b = bf16::from_f32(x).to_bits();
+        if (b & 0x8000) != 0 { !b } else { b | 0x8000 }
+    }
+
+    // 1. `nc_dsa_indexer_scores_tc_u16` (`128`-key 4-subtile QMMA TC for `m = 3` decode & `m = 9` prefill)
+    let seq_cap = 320usize;
+    let base_pos = 280usize;
+    for &m in &[3usize, 9usize] {
+        let mut iq = vec![0u8; m * 4 * 128];
+        for (i, b) in iq.iter_mut().enumerate() {
+            *b = (((i * 29 + 7) % 120) as u8) ^ (((i & 1) as u8) << 7);
+        }
+        let iw: Vec<f32> = (0..m * 4).map(|i| 0.04 + (i as f32) * 0.015).collect();
+        let mut idx_cache = vec![0u8; seq_cap * 132];
+        for s in 0..seq_cap {
+            for c in 0..128 {
+                idx_cache[s * 132 + c] = (((s * 43 + c * 17) % 120) as u8) ^ ((((s + c) & 1) as u8) << 7);
+            }
+            let ks: f32 = 0.125 + ((s % 5) as f32) * 0.0625;
+            idx_cache[s * 132 + 128..s * 132 + 132].copy_from_slice(&ks.to_le_bytes());
+        }
+
+        let d_iq = DeviceBuffer::alloc(&h.ctx, iq.len())?;
+        d_iq.write(0, &iq)?;
+        let d_iw = DeviceBuffer::alloc(&h.ctx, iw.len() * 4)?;
+        d_iw.write(0, bytemuck::cast_slice(&iw))?;
+        let d_kc = DeviceBuffer::alloc(&h.ctx, idx_cache.len())?;
+        d_kc.write(0, &idx_cache)?;
+        let d_ref_f32 = DeviceBuffer::alloc(&h.ctx, m * seq_cap * 4)?;
+        let d_u16 = DeviceBuffer::alloc(&h.ctx, m * seq_cap * 2)?;
+
+        let mut sc_ref = NcDsaIndexerScoreArgs {
+            iq_fp8: d_iq.ptr(),
+            iw_scaled: d_iw.ptr(),
+            idx_cache: d_kc.ptr(),
+            scores_out: d_ref_f32.ptr(),
+            pos_ptr: 0,
+            base_pos: base_pos as i32,
+            num_tokens: m as i32,
+            max_seq_kv: seq_cap as i32,
+            dsa_n_heads: 4,
+            dsa_head_dim: 128,
+            _pad: 0,
+        };
+        let mut sc_u16 = sc_ref;
+        sc_u16.scores_out = d_u16.ptr();
+        unsafe {
+            h.kernels.launch(
+                "nc_dsa_indexer_scores",
+                &LaunchConfig::new([(seq_cap as u32).div_ceil(128), m as u32, 1], [128, 1, 1], &h.stream),
+                &mut sc_ref,
+            )?;
+            h.kernels.launch(
+                "nc_dsa_indexer_scores_tc_u16",
+                &LaunchConfig::new([(seq_cap as u32).div_ceil(128), (m as u32).div_ceil(4), 1], [128, 1, 1], &h.stream),
+                &mut sc_u16,
+            )?;
+        }
+        h.stream.synchronize()?;
+
+        let mut ref_f = vec![0.0f32; m * seq_cap];
+        d_ref_f32.read(0, bytemuck::cast_slice_mut(&mut ref_f))?;
+        let mut got_u16 = vec![0u16; m * seq_cap];
+        d_u16.read(0, bytemuck::cast_slice_mut(&mut got_u16))?;
+        for i in 0..ref_f.len() {
+            let want = f32_to_ord16(ref_f[i]);
+            let diff = (want as i32 - got_u16[i] as i32).abs();
+            assert!(diff <= 1, "m={m} idx={i}: want ord16={want:#06x} got={:#06x}", got_u16[i]);
+        }
+    }
+
+    // 2. Zero-overflow 64-SM `u16` parallel top-k + 2-pass `nc_dsa_topk_select_u16` with `> 18,500` sparse ReLU ties!
+    let m_long = 2usize;
+    let seq_long = 20_480usize;
+    let base_long = 20_000usize;
+    let topk = 2048usize;
+    let mut scores_u16 = vec![0x8000u16; m_long * seq_long]; // >18,500 identical 0.0 ReLU ties!
+    for t in 0..m_long {
+        let vlen = base_long + t + 1;
+        // Only 600 strictly positive scores (< 2048) -> forces 1,448 ties from the 19,400+ zero-score bucket!
+        for k in 0..600usize {
+            let pos = (k * 31 + t * 13) % vlen;
+            scores_u16[t * seq_long + pos] = 0xBC00u16 + ((k % 512) as u16);
+        }
+        for s in vlen..seq_long {
+            scores_u16[t * seq_long + s] = 0x007Fu16; // -INFINITY
+        }
+    }
+
+    let d_sc16 = DeviceBuffer::alloc(&h.ctx, scores_u16.len() * 2)?;
+    d_sc16.write(0, bytemuck::cast_slice(&scores_u16))?;
+    let d_out_ser = DeviceBuffer::alloc(&h.ctx, m_long * topk * 4)?;
+    let d_out_par = DeviceBuffer::alloc(&h.ctx, m_long * topk * 4)?;
+    let d_hist16 = DeviceBuffer::alloc(&h.ctx, m_long * 65536 * 4)?;
+    d_hist16.zero()?;
+    let d_b16_st = DeviceBuffer::alloc(&h.ctx, m_long * 4 * 4)?;
+    let d_cta_ties = DeviceBuffer::alloc(&h.ctx, m_long * 64 * 4)?;
+
+    let mut ser_tk = NcDsaTopkArgs {
+        scores: d_sc16.ptr(),
+        topk_out: d_out_ser.ptr(),
+        pos_ptr: 0,
+        base_pos: base_long as i32,
+        num_tokens: m_long as i32,
+        score_stride: seq_long as i32,
+        topk: topk as i32,
+    };
+    let mut par_tk = NcDsaTopkParArgs {
+        scores: d_sc16.ptr(),
+        hist16: d_hist16.ptr(),
+        b16_state: d_b16_st.ptr(),
+        tie_ords: d_cta_ties.ptr(),
+        tie_idxs: 0,
+        topk_out: d_out_par.ptr(),
+        pos_ptr: 0,
+        base_pos: base_long as i32,
+        num_tokens: m_long as i32,
+        score_stride: seq_long as i32,
+        topk: topk as i32,
+        max_ties: 64,
+        _pad: 0,
+    };
+    unsafe {
+        h.kernels.launch(
+            "nc_dsa_topk_select_u16",
+            &LaunchConfig::new([m_long as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut ser_tk,
+        )?;
+        h.kernels.launch(
+            "nc_dsa_topk_par_u16_hist",
+            &LaunchConfig::new([64, m_long as u32, 1], [256, 1, 1], &h.stream),
+            &mut par_tk,
+        )?;
+        h.kernels.launch(
+            "nc_dsa_topk_par_u16_pick",
+            &LaunchConfig::new([m_long as u32, 1, 1], [256, 1, 1], &h.stream),
+            &mut par_tk,
+        )?;
+        h.kernels.launch(
+            "nc_dsa_topk_par_u16_emit",
+            &LaunchConfig::new([64, m_long as u32, 1], [256, 1, 1], &h.stream),
+            &mut par_tk,
+        )?;
+        h.kernels.launch(
+            "nc_dsa_topk_par_u16_ties",
+            &LaunchConfig::new([64, m_long as u32, 1], [256, 1, 1], &h.stream),
+            &mut par_tk,
+        )?;
+    }
+    h.stream.synchronize()?;
+
+    let mut got_ser = read_i32(&d_out_ser, m_long * topk)?;
+    let mut got_par = read_i32(&d_out_par, m_long * topk)?;
+    for t in 0..m_long {
+        let vlen = base_long + t + 1;
+        let mut cpu_pairs: Vec<(u16, usize)> = (0..vlen)
+            .map(|i| (scores_u16[t * seq_long + i], i))
+            .collect();
+        cpu_pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut want: Vec<i32> = cpu_pairs[..topk].iter().map(|&(_, i)| i as i32).collect();
+        want.sort_unstable();
+        let s_slice = &mut got_ser[t * topk..(t + 1) * topk];
+        let p_slice = &mut got_par[t * topk..(t + 1) * topk];
+        s_slice.sort_unstable();
+        p_slice.sort_unstable();
+        assert_eq!(s_slice, &want[..], "2-pass u16 top-k mismatch at t={t}");
+        assert_eq!(p_slice, &want[..], "64-SM zero-overflow u16 top-k mismatch at t={t}");
+    }
+    Ok(())
+}

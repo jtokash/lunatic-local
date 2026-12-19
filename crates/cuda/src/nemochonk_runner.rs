@@ -25,7 +25,20 @@ use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
 const MAX_SPEC_W: usize = 4; // cur_tok + 3 MTP / burst draft tokens
-const GRAPH_SEQ_BUCKET: usize = 2048;
+const DSA_SCORE_STRIP_M: usize = 128; // strip-mines `ws.dsa_scores` (`256 MiB` vs `8.00 GiB` @ 1M ctx!)
+const DSA_PAR_TOPK_M: usize = 16; // 64-SM parallel `u16` top-k batch width (`4 MiB` L2-resident `hist16`)
+
+#[inline]
+fn graph_seq_bucket(target_len: usize, max_ctx: usize) -> usize {
+    let step = if target_len <= 32_768 {
+        2048
+    } else if target_len <= 262_144 {
+        8192
+    } else {
+        32_768
+    };
+    (target_len.div_ceil(step) * step).min(max_ctx).max(1)
+}
 
 struct GdpStateSlot {
     state: DeviceBuffer,      // F32 [H, 64, 128]
@@ -351,10 +364,9 @@ struct NemoWorkspace {
     dsa_iw_scaled: DeviceBuffer, // f32  [max_batch, dsa_h]
     dsa_scores: DeviceBuffer,    // f32  [max_batch, max_ctx]
     dsa_topk: DeviceBuffer,      // i32  [max_batch, topk]
-    dsa_hist16: DeviceBuffer,    // u32  [MAX_SPEC_W, 65536] (self-resetting 64-SM long-ctx top-k histogram)
-    dsa_b16_state: DeviceBuffer, // i32  [MAX_SPEC_W, 4]
-    dsa_tie_ords: DeviceBuffer,  // u32  [MAX_SPEC_W, 8192]
-    dsa_tie_idxs: DeviceBuffer,  // i32  [MAX_SPEC_W, 8192]
+    dsa_hist16: DeviceBuffer,    // u32  [DSA_PAR_TOPK_M, 65536] (self-resetting 64-SM long-ctx top-k histogram)
+    dsa_b16_state: DeviceBuffer, // i32  [DSA_PAR_TOPK_M, 4]
+    dsa_tie_ords: DeviceBuffer,  // i32  [DSA_PAR_TOPK_M, 64] (per-CTA tie counts)
     dsa_split_acc: DeviceBuffer, // f32  [MAX_SPEC_W, n_heads, 8, head_dim]
     dsa_split_lse: DeviceBuffer, // f32  [MAX_SPEC_W, n_heads, 8, 2]
     dsa_attn_out: DeviceBuffer,  // bf16 [max_batch, n_heads * hd]
@@ -653,12 +665,11 @@ impl NemoChonkCuda {
             dsa_ikw_bf16: a(max_batch * (cfg.dsa_head_dim + cfg.dsa_n_heads) * 2)?,
             dsa_iq_fp8: a(max_batch * cfg.dsa_n_heads * cfg.dsa_head_dim)?,
             dsa_iw_scaled: a(max_batch * cfg.dsa_n_heads * 4)?,
-            dsa_scores: a(max_batch * max_ctx * 4)?,
+            dsa_scores: a(max_batch.min(DSA_SCORE_STRIP_M) * max_ctx * 2)?,
             dsa_topk: a(max_batch * max_topk * 4)?,
-            dsa_hist16: a(MAX_SPEC_W * 65536 * 4)?,
-            dsa_b16_state: a(MAX_SPEC_W * 16)?,
-            dsa_tie_ords: a(MAX_SPEC_W * 8192 * 4)?,
-            dsa_tie_idxs: a(MAX_SPEC_W * 8192 * 4)?,
+            dsa_hist16: a(DSA_PAR_TOPK_M * 65536 * 4)?,
+            dsa_b16_state: a(DSA_PAR_TOPK_M * 16)?,
+            dsa_tie_ords: a(DSA_PAR_TOPK_M * 64 * 4)?,
             dsa_split_acc: a(MAX_SPEC_W * cfg.n_heads * 32 * cfg.head_dim * 4)?,
             dsa_split_lse: a(MAX_SPEC_W * cfg.n_heads * 32 * 2 * 4)?,
             dsa_attn_out: a(max_batch * cfg.n_heads * cfg.head_dim * 2)?,
@@ -707,6 +718,68 @@ impl NemoChonkCuda {
 
     pub fn weights_vram_bytes(&self) -> usize {
         self.weights.total_vram_bytes
+    }
+
+    pub fn vram_used_and_total_bytes(&self) -> Result<(usize, usize)> {
+        let (free, total) = self.ctx.mem_info()?;
+        Ok((total.saturating_sub(free), total))
+    }
+
+    /// Populate `0..active_len` across all trunk & MTP `DSA` KV (`528 B`) + Indexer (`132 B`) caches
+    /// directly on GPU in `< 20 ms` and anchor `NemoPrefixRing` at `active_len` (`[1, 16, 16, ...]`),
+    /// enabling fast hardware benchmarking of warm append-hit TTFT and MTP decode at `128K -> 1M` active tokens!
+    pub fn seed_synthetic_active_context(&mut self, active_len: usize, seed_tok: u32) -> Result<Vec<u32>> {
+        ensure!(
+            active_len >= 16 && active_len < self.max_ctx,
+            "active_len {active_len} out of range 16..{}",
+            self.max_ctx
+        );
+        self.clear_prefix_cache();
+        self.reset()?;
+
+        // Warm GDP recurrent/conv states + normed_out with 16 real prefix tokens first
+        let mut prefix = vec![seed_tok; active_len];
+        prefix[0] = 1;
+        let _ = self.prefill_internal(&prefix[..16], None, true)?;
+
+        // Fill `0..active_len` of all trunk + MTP DSA KV & Indexer caches with valid non-NaN E4M3 rows on GPU!
+        for slot in self.dsa_slots.iter().chain(self.mtp_dsa_slot.iter()) {
+            let mut kw = NcDsaKvWriteArgs {
+                qkv: 0,
+                iq_bf16: 0,
+                ik_weights_bf16: 0,
+                k_norm_w: 0,
+                k_norm_b: 0,
+                kv_cache: slot.kv_cache.ptr(),
+                idx_cache: slot.idx_cache.ptr(),
+                iq_fp8_out: 0,
+                iw_scaled_out: 0,
+                pos_ptr: 0,
+                base_pos: 0,
+                num_tokens: active_len as i32,
+                n_heads: self.cfg.n_heads as i32,
+                head_dim: self.cfg.head_dim as i32,
+                dsa_n_heads: self.cfg.dsa_n_heads as i32,
+                dsa_head_dim: self.cfg.dsa_head_dim as i32,
+                fp8_kv_cache: i32::from(slot.fp8_kv),
+                eps: self.cfg.dsa_norm_eps,
+            };
+            unsafe {
+                self.kernels.launch(
+                    "nc_seed_synthetic_dsa_cache",
+                    &LaunchConfig::new([active_len as u32, 1, 1], [128, 1, 1], &self.stream_main),
+                    &mut kw,
+                )?;
+            }
+        }
+
+        self.pos = active_len;
+        self.mtp_pos = active_len.saturating_sub(1);
+        self.active_tokens.clone_from(&prefix);
+        self.prefix_ring.dsa_lineage.clone_from(&prefix);
+        self.save_gpu_prefix_slot(&prefix, self.ws.mtp_prev_h.ptr(), true)?;
+        self.stream_main.synchronize()?;
+        Ok(prefix)
     }
 
     pub fn has_draft(&self) -> bool {
@@ -985,96 +1058,124 @@ impl NemoChonkCuda {
             )?;
         }
 
-        let seq_cap = max_seq_kv.max(1).min(self.max_ctx);
-        let mut sc = NcDsaIndexerScoreArgs {
-            iq_fp8: self.ws.dsa_iq_fp8.ptr(),
-            iw_scaled: self.ws.dsa_iw_scaled.ptr(),
-            idx_cache: cache.idx_cache.ptr(),
-            scores_out: self.ws.dsa_scores.ptr(),
-            pos_ptr,
-            base_pos: base_pos as i32,
-            num_tokens: m as i32,
-            max_seq_kv: seq_cap as i32,
-            dsa_n_heads: self.cfg.dsa_n_heads as i32,
-            dsa_head_dim: self.cfg.dsa_head_dim as i32,
-            _pad: 0,
-        };
-        if m >= 8 && self.cfg.dsa_n_heads == 4 && self.cfg.dsa_head_dim == 128 && !env_flag("LUNATIC_NO_TC_INDEXER") {
-            unsafe {
-                self.kernels.launch(
-                    "nc_dsa_indexer_scores_tc",
-                    &LaunchConfig::new(
-                        [(seq_cap as u32).div_ceil(32), (m as u32).div_ceil(4), 1],
-                        [128, 1, 1],
-                        &self.stream_main,
-                    ),
-                    &mut sc,
-                )?;
-            }
+        let raw_seq_cap = max_seq_kv.max(1).min(self.max_ctx);
+        let seq_cap = if raw_seq_cap.div_ceil(8) * 8 <= self.max_ctx {
+            raw_seq_cap.div_ceil(8) * 8
         } else {
-            unsafe {
-                self.kernels.launch(
-                    "nc_dsa_indexer_scores",
-                    &LaunchConfig::new([(seq_cap as u32).div_ceil(128), m as u32, 1], [128, 1, 1], &self.stream_main),
-                    &mut sc,
-                )?;
-            }
-        }
+            raw_seq_cap
+        };
+        let iq_row_bytes = self.cfg.dsa_n_heads * self.cfg.dsa_head_dim;
+        let iw_row_bytes = self.cfg.dsa_n_heads * 4;
+        let tk_row_bytes = topk * 4;
+        let use_tc_u16 = seq_cap >= 128
+            && self.cfg.dsa_n_heads == 4
+            && self.cfg.dsa_head_dim == 128
+            && !env_flag("LUNATIC_NO_TC_INDEXER");
+        let use_par_topk = seq_cap > 4096
+            && (m <= MAX_SPEC_W || seq_cap >= 32_768)
+            && !env_flag("LUNATIC_NO_PAR_TOPK");
 
-        if seq_cap > 4096 && m <= MAX_SPEC_W && !env_flag("LUNATIC_NO_PAR_TOPK") {
-            let mut pk = NcDsaTopkParArgs {
-                scores: self.ws.dsa_scores.ptr(),
-                hist16: self.ws.dsa_hist16.ptr(),
-                b16_state: self.ws.dsa_b16_state.ptr(),
-                tie_ords: self.ws.dsa_tie_ords.ptr(),
-                tie_idxs: self.ws.dsa_tie_idxs.ptr(),
-                topk_out: self.ws.dsa_topk.ptr(),
-                pos_ptr,
-                base_pos: base_pos as i32,
-                num_tokens: m as i32,
-                score_stride: seq_cap as i32,
-                topk: topk as i32,
-                max_ties: 8192,
+        for m_off in (0..m).step_by(DSA_SCORE_STRIP_M) {
+            let m_cur = (m - m_off).min(DSA_SCORE_STRIP_M);
+            let strip_base = base_pos + m_off;
+            let mut sc = NcDsaIndexerScoreArgs {
+                iq_fp8: self.ws.dsa_iq_fp8.ptr() + (m_off * iq_row_bytes) as u64,
+                iw_scaled: self.ws.dsa_iw_scaled.ptr() + (m_off * iw_row_bytes) as u64,
+                idx_cache: cache.idx_cache.ptr(),
+                scores_out: self.ws.dsa_scores.ptr(),
+                pos_ptr: if m_off == 0 { pos_ptr } else { 0 },
+                base_pos: strip_base as i32,
+                num_tokens: m_cur as i32,
+                max_seq_kv: seq_cap as i32,
+                dsa_n_heads: self.cfg.dsa_n_heads as i32,
+                dsa_head_dim: self.cfg.dsa_head_dim as i32,
                 _pad: 0,
             };
-            unsafe {
-                self.kernels.launch(
-                    "nc_dsa_topk_par_hist",
-                    &LaunchConfig::new([64, m as u32, 1], [256, 1, 1], &self.stream_main),
-                    &mut pk,
-                )?;
-                self.kernels.launch(
-                    "nc_dsa_topk_par_pick_b16",
-                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
-                    &mut pk,
-                )?;
-                self.kernels.launch(
-                    "nc_dsa_topk_par_emit",
-                    &LaunchConfig::new([64, m as u32, 1], [256, 1, 1], &self.stream_main),
-                    &mut pk,
-                )?;
-                self.kernels.launch(
-                    "nc_dsa_topk_par_finish",
-                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
-                    &mut pk,
-                )?;
+            if use_tc_u16 {
+                unsafe {
+                    self.kernels.launch(
+                        "nc_dsa_indexer_scores_tc_u16",
+                        &self.cfg_pdl(
+                            [(seq_cap as u32).div_ceil(128), (m_cur as u32).div_ceil(4), 1],
+                            [128, 1, 1],
+                            &self.stream_main,
+                            m,
+                        ),
+                        &mut sc,
+                    )?;
+                }
+            } else {
+                unsafe {
+                    self.kernels.launch(
+                        "nc_dsa_indexer_scores_u16",
+                        &LaunchConfig::new(
+                            [(seq_cap as u32).div_ceil(128), m_cur as u32, 1],
+                            [128, 1, 1],
+                            &self.stream_main,
+                        ),
+                        &mut sc,
+                    )?;
+                }
             }
-        } else {
-            let mut tk = NcDsaTopkArgs {
-                scores: self.ws.dsa_scores.ptr(),
-                topk_out: self.ws.dsa_topk.ptr(),
-                pos_ptr,
-                base_pos: base_pos as i32,
-                num_tokens: m as i32,
-                score_stride: seq_cap as i32,
-                topk: topk as i32,
-            };
-            unsafe {
-                self.kernels.launch(
-                    "nc_dsa_topk_select",
-                    &LaunchConfig::new([m as u32, 1, 1], [256, 1, 1], &self.stream_main),
-                    &mut tk,
-                )?;
+
+            if use_par_topk {
+                for p_off in (0..m_cur).step_by(DSA_PAR_TOPK_M) {
+                    let p_cur = (m_cur - p_off).min(DSA_PAR_TOPK_M);
+                    let mut pk = NcDsaTopkParArgs {
+                        scores: self.ws.dsa_scores.ptr() + (p_off * seq_cap * 2) as u64,
+                        hist16: self.ws.dsa_hist16.ptr(),
+                        b16_state: self.ws.dsa_b16_state.ptr(),
+                        tie_ords: self.ws.dsa_tie_ords.ptr(),
+                        tie_idxs: 0,
+                        topk_out: self.ws.dsa_topk.ptr() + ((m_off + p_off) * tk_row_bytes) as u64,
+                        pos_ptr: if m_off == 0 && p_off == 0 { pos_ptr } else { 0 },
+                        base_pos: (strip_base + p_off) as i32,
+                        num_tokens: p_cur as i32,
+                        score_stride: seq_cap as i32,
+                        topk: topk as i32,
+                        max_ties: 64,
+                        _pad: 0,
+                    };
+                    unsafe {
+                        self.kernels.launch(
+                            "nc_dsa_topk_par_u16_hist",
+                            &self.cfg_pdl([64, p_cur as u32, 1], [256, 1, 1], &self.stream_main, m),
+                            &mut pk,
+                        )?;
+                        self.kernels.launch(
+                            "nc_dsa_topk_par_u16_pick",
+                            &self.cfg_pdl([p_cur as u32, 1, 1], [256, 1, 1], &self.stream_main, m),
+                            &mut pk,
+                        )?;
+                        self.kernels.launch(
+                            "nc_dsa_topk_par_u16_emit",
+                            &self.cfg_pdl([64, p_cur as u32, 1], [256, 1, 1], &self.stream_main, m),
+                            &mut pk,
+                        )?;
+                        self.kernels.launch(
+                            "nc_dsa_topk_par_u16_ties",
+                            &self.cfg_pdl([64, p_cur as u32, 1], [256, 1, 1], &self.stream_main, m),
+                            &mut pk,
+                        )?;
+                    }
+                }
+            } else {
+                let mut tk = NcDsaTopkArgs {
+                    scores: self.ws.dsa_scores.ptr(),
+                    topk_out: self.ws.dsa_topk.ptr() + (m_off * tk_row_bytes) as u64,
+                    pos_ptr: if m_off == 0 { pos_ptr } else { 0 },
+                    base_pos: strip_base as i32,
+                    num_tokens: m_cur as i32,
+                    score_stride: seq_cap as i32,
+                    topk: topk as i32,
+                };
+                unsafe {
+                    self.kernels.launch(
+                        "nc_dsa_topk_select_u16",
+                        &LaunchConfig::new([m_cur as u32, 1, 1], [256, 1, 1], &self.stream_main),
+                        &mut tk,
+                    )?;
+                }
             }
         }
 
@@ -2339,7 +2440,7 @@ impl NemoChonkCuda {
     fn step_m1(&mut self, cur_tok: u32, sample: Option<(&CudaSampleCfg, u64)>) -> Result<u32> {
         ensure!(self.pos < self.max_ctx, "context capacity {} reached", self.max_ctx);
         let greedy = sample.is_none_or(|(s, _)| s.temp <= 0.0);
-        let seq_bucket = ((self.pos + 1).div_ceil(GRAPH_SEQ_BUCKET) * GRAPH_SEQ_BUCKET).min(self.max_ctx);
+        let seq_bucket = graph_seq_bucket(self.pos + 1, self.max_ctx);
 
         let tok_arr = [cur_tok as i32];
         let pos_arr = [self.pos as i32];
@@ -2423,7 +2524,7 @@ impl NemoChonkCuda {
             self.ws.mtp_prev_h.ptr()
         };
         let d1_base = self.pos - 1 - n_ref;
-        let seq_bucket = ((self.pos + depth).div_ceil(GRAPH_SEQ_BUCKET) * GRAPH_SEQ_BUCKET).min(self.max_ctx);
+        let seq_bucket = graph_seq_bucket(self.pos + depth, self.max_ctx);
         let can_graph_mtp = self.allow_cuda_graph && self.cfg.dim >= 128 && self.cfg.dim.is_multiple_of(128);
         if can_graph_mtp && self.mtp_step_graph.as_ref().is_none_or(|g| g.seq_bucket != seq_bucket) {
             self.stream_main.synchronize()?;
@@ -2577,7 +2678,7 @@ impl NemoChonkCuda {
             && self.cfg.dim.is_multiple_of(128)
         {
             let g_slot = w - 1;
-            let seq_bucket = ((self.pos + w).div_ceil(GRAPH_SEQ_BUCKET) * GRAPH_SEQ_BUCKET).min(self.max_ctx);
+            let seq_bucket = graph_seq_bucket(self.pos + w, self.max_ctx);
             let need_capture = self.m_graphs[g_slot].as_ref().is_none_or(|g| g.seq_bucket != seq_bucket);
             if need_capture {
                 self.stream_main.synchronize()?;
