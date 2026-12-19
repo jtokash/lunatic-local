@@ -19,6 +19,10 @@ pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod nemotron_asr;
 #[cfg(feature = "cuda")]
+pub mod nemotron_decision;
+#[cfg(feature = "cuda")]
+pub mod nemotron_h;
+#[cfg(feature = "cuda")]
 pub mod nemotron_transcribe;
 #[cfg(feature = "cuda")]
 pub mod params;
@@ -55,6 +59,10 @@ pub use engine::CudaEngine;
 pub use flint::{FlintCuda, FlintCudaConfig};
 #[cfg(feature = "cuda")]
 pub use nemotron_asr::NemotronAsrCuda;
+#[cfg(feature = "cuda")]
+pub use nemotron_decision::NemotronDecisionCuda;
+#[cfg(feature = "cuda")]
+pub use nemotron_h::NemotronHCuda;
 #[cfg(feature = "cuda")]
 pub use nemotron_transcribe::Nemotron35TranscribeCuda;
 #[cfg(feature = "cuda")]

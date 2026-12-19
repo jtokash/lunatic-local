@@ -170,13 +170,6 @@ const BLACKWELL_HW: &[&str] = &[
     "nvidia-dgx-spark",
 ];
 
-const METAL_AND_VULKAN_HW: &[&str] = &[
-    "apple-silicon",
-    "amd-rdna-apu",
-    "amd-rdna-dgpu",
-    "intel-arc",
-];
-
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
@@ -778,7 +771,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 22.5,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "default fast 4-bit with inline MTP",
             },
             QuantEntry {
@@ -786,7 +779,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 30.0,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "near-lossless 8-bit",
             },
         ],
@@ -810,7 +803,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 3.9,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "near-lossless 8-bit, fits all devices",
             },
             QuantEntry {
@@ -818,7 +811,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 2.6,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "compact 4-bit",
             },
         ],
@@ -842,7 +835,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 68.0,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "128+ GiB unified memory",
             },
             QuantEntry {
@@ -850,7 +843,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 62.0,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "compact 4-bit for 96+ GiB UMA",
             },
         ],
@@ -874,7 +867,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 4.8,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "fast calibrated decision scoring",
             },
             QuantEntry {
@@ -882,7 +875,7 @@ pub const MODELS: &[ModelSpec] = &[
                 weights_gib: 8.4,
                 recommended: false,
                 min_tp: 1,
-                hardware_ids: METAL_AND_VULKAN_HW,
+                hardware_ids: ALL_HW,
                 notes: "highest Brier/accuracy 8-bit",
             },
         ],

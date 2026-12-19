@@ -44,6 +44,11 @@ pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
     Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
+    NemotronH {
+        runner: Box<cuda::NemotronHCuda>,
+        use_spec: bool,
+    },
+    NemotronDecision(Box<cuda::NemotronDecisionCuda>),
 }
 
 #[cfg(feature = "cuda")]
@@ -53,6 +58,8 @@ impl CudaGraph {
             Self::Engine(r) => r.reset(),
             Self::Qwen4Hf(r) => r.reset(),
             Self::Qwen4HfTp2(r) => r.reset(),
+            Self::NemotronH { runner, .. } => runner.reset(),
+            Self::NemotronDecision(_) => Ok(()),
         }
     }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
@@ -60,6 +67,8 @@ impl CudaGraph {
             Self::Engine(r) => r.reset_seq_slot(slot),
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
             Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
+            Self::NemotronH { runner, .. } => runner.reset(),
+            Self::NemotronDecision(_) => Ok(()),
         }
     }
     pub fn has_draft(&self) -> bool {
@@ -67,6 +76,8 @@ impl CudaGraph {
             Self::Engine(r) => r.has_mtp(),
             Self::Qwen4Hf(r) => r.has_draft(),
             Self::Qwen4HfTp2(r) => r.has_draft(),
+            Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
+            Self::NemotronDecision(_) => false,
         }
     }
     pub fn kv_fp8(&self) -> bool {
@@ -74,6 +85,7 @@ impl CudaGraph {
             Self::Engine(r) => r.kv_fp8(),
             Self::Qwen4Hf(r) => r.kv_fp8(),
             Self::Qwen4HfTp2(r) => r.kv_fp8(),
+            Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -90,31 +102,38 @@ impl CudaGraph {
                 if r.has_draft() { "dflash2" } else { "plain" },
                 if r.kv_fp8() { "fp8" } else { "bf16" }
             ),
+            Self::NemotronH { runner, .. } => runner.backend_summary(),
+            Self::NemotronDecision(r) => r.backend_summary(),
         }
     }
     pub fn is_inkling(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_inkling(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
     pub fn is_qwen4(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_qwen4(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
+            Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
     }
     pub fn is_flint(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_flint(),
-            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => false,
+            Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
         }
+    }
+    pub fn is_nemotron_decision(&self) -> bool {
+        matches!(self, Self::NemotronDecision(_))
     }
     pub fn num_slots(&self) -> usize {
         match self {
             Self::Engine(r) => r.num_slots(),
             Self::Qwen4Hf(r) => r.num_slots(),
             Self::Qwen4HfTp2(r) => r.num_slots(),
+            Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
         }
     }
     pub fn slot_ctx_cap(&self) -> usize {
@@ -122,20 +141,24 @@ impl CudaGraph {
             Self::Engine(r) => r.slot_ctx_cap(),
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
             Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
+            Self::NemotronH { runner, .. } => runner.ctx_cap,
+            Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
         }
     }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
-            Self::Qwen4HfTp2(_) => Ok(0),
+            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
+            Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
         }
     }
     pub fn last_prefix_hit(&self) -> usize {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
             Self::Qwen4Hf(r) => r.last_prefix_hit(),
-            Self::Qwen4HfTp2(_) => 0,
+            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => 0,
+            Self::NemotronH { runner, .. } => runner.last_prefix_hit,
         }
     }
     pub fn chat_stream(
@@ -166,6 +189,12 @@ impl CudaGraph {
                 r.reset()?;
                 r.generate_stream(ids, max_new, sample, sink)
             }
+            Self::NemotronH { runner, use_spec } => runner
+                .generate_stream_with_burst(ids, max_new, sample, *use_spec, prediction_tokens, shadow_views, sink)
+                .map(|(_, st)| st),
+            Self::NemotronDecision(_) => {
+                bail!("model is a decision-only model and does not support text generation")
+            }
         }
     }
     pub fn generate_stream(
@@ -180,6 +209,12 @@ impl CudaGraph {
             Self::Engine(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::Qwen4Hf(r) => r.generate_stream(ids, max_new, sample, sink),
             Self::Qwen4HfTp2(r) => r.generate_stream(ids, max_new, sample, sink),
+            Self::NemotronH { runner, use_spec } => runner
+                .generate_stream(ids, max_new, sample, *use_spec, sink)
+                .map(|(_, st)| st),
+            Self::NemotronDecision(_) => {
+                bail!("model is a decision-only model and does not support text generation")
+            }
         }
     }
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
@@ -187,6 +222,10 @@ impl CudaGraph {
             Self::Engine(r) => r.eval_logits(ids),
             Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::NemotronH { runner, .. } => runner.eval_logits(ids),
+            Self::NemotronDecision(_) => {
+                bail!("model is a decision-only model and does not support next-token generation")
+            }
         }
     }
     pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
@@ -195,6 +234,8 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => {
                 bail!("multimodal vision input is not yet supported for HF safetensors Qwen4; use GGUF + mmproj")
             }
+            Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
+            Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
         }
     }
     pub fn chat_stream_mm(
@@ -210,6 +251,8 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => {
                 bail!("multimodal vision input is not yet supported for HF safetensors Qwen4; use GGUF + mmproj")
             }
+            Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
+            Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
         }
     }
     pub fn prefill_ragged_slots(
@@ -219,7 +262,9 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) => bail!("multi-slot prefill_ragged_slots not supported on Qwen4HfTp2"),
+            Self::Qwen4HfTp2(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+                bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
+            }
         }
     }
     pub fn step_batched_slots(
@@ -232,12 +277,14 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) => bail!("multi-slot step_batched_slots not supported on Qwen4HfTp2"),
+            Self::Qwen4HfTp2(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+                bail!("multi-slot step_batched_slots not supported for this CUDA engine")
+            }
         }
     }
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => false,
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
         }
     }
@@ -248,7 +295,9 @@ impl CudaGraph {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) => anyhow::bail!("batched spec not supported for this CUDA engine"),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => {
+                anyhow::bail!("batched spec not supported for this CUDA engine")
+            }
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
         }
     }
@@ -807,6 +856,111 @@ impl Engine {
             if prefer_cuda {
                 let g = gguf::Gguf::open(model)?;
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
+                let is_nd = model::nemotron_decision::is_nemotron_decision_gguf(&g);
+                let is_nh = matches!(arch, "nemotron_h" | "nemotron_h_moe");
+                if is_nd {
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
+                    let mut label_token_ids = Vec::with_capacity(cfg.labels.len());
+                    for lbl in &cfg.labels {
+                        let ids = tok.encode_no_special(lbl)?;
+                        if ids.len() != 1 {
+                            bail!("Nemotron-3.5-Decision label {lbl:?} tokenized to {} tokens (expected 1)", ids.len());
+                        }
+                        label_token_ids.push(ids[0]);
+                    }
+                    let sc_path = model.with_extension("qsc");
+                    let sc = match sidecar::Sidecar::open(&sc_path) {
+                        Ok(s) if !s.needs_rebuild(&g) => s,
+                        _ => {
+                            sidecar::build(&g, &sc_path, 4096)?;
+                            sidecar::Sidecar::open(&sc_path)?
+                        }
+                    };
+                    let nd = cuda::NemotronDecisionCuda::open_default(
+                        &g,
+                        &sc,
+                        label_token_ids,
+                        first_cuda_device_ordinal(devices_spec),
+                    )?;
+                    let max_model_len = nd.cfg.ctx_len;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::NemotronDecision(Box::new(nd)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops: Vec::new(),
+                    });
+                }
+                if is_nh {
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let cfg = model::nemotron_h::NemotronHConfig::from_gguf(&g)?;
+                    let sc_path = model.with_extension("qsc");
+                    let sc = match sidecar::Sidecar::open(&sc_path) {
+                        Ok(s) if !s.needs_rebuild(&g) => s,
+                        _ => {
+                            sidecar::build(&g, &sc_path, 4096)?;
+                            sidecar::Sidecar::open(&sc_path)?
+                        }
+                    };
+                    let use_spec = n_draft > 0;
+                    let ext_mtp_path = if use_spec && !cfg.has_inline_mtp {
+                        draft_path
+                            .map(Path::to_path_buf)
+                            .or_else(|| model::nemotron_h::discover_mtp_gguf(model))
+                    } else {
+                        None
+                    };
+                    let ext_mtp_loaded = if let Some(ref mp) = ext_mtp_path {
+                        let mg = gguf::Gguf::open(mp)?;
+                        let msc_path = mp.with_extension("qsc");
+                        let msc = match sidecar::Sidecar::open(&msc_path) {
+                            Ok(s) if !s.needs_rebuild(&mg) => s,
+                            _ => {
+                                sidecar::build(&mg, &msc_path, 4096)?;
+                                sidecar::Sidecar::open(&msc_path)?
+                            }
+                        };
+                        Some((mg, msc))
+                    } else {
+                        None
+                    };
+                    let eff_chunk = chunk.unwrap_or(512);
+                    let nh = cuda::NemotronHCuda::open_default(
+                        &g,
+                        &sc,
+                        ctx as usize,
+                        eff_chunk,
+                        ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                        use_spec,
+                        first_cuda_device_ordinal(devices_spec),
+                    )?;
+                    let mut extra_stops = Vec::new();
+                    if let Ok(v) = tok.encode("<|im_end|>") {
+                        if v.len() == 1 {
+                            extra_stops.push(v[0]);
+                        }
+                    }
+                    let max_model_len = nh.ctx_cap as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::NemotronH {
+                                runner: Box::new(nh),
+                                use_spec,
+                            },
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
                 if matches!(arch, "inkling2_loop" | "inkling2" | "qwen4exp" | "flint" | "qwen35" | "qwen35moe") || !cfg!(feature = "vulkan") || tp_size > 1 {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
@@ -1377,7 +1531,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::NemotronDecision { .. }),
             #[cfg(feature = "cuda")]
-            Backend::Cuda { .. } => false,
+            Backend::Cuda { graph, .. } => graph.is_nemotron_decision(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -1416,6 +1570,14 @@ impl Engine {
                 engine.cfg.readout_token_id,
             ));
         }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::NemotronDecision(engine), .. } = &self.backend {
+            return Some((
+                &engine.cfg.labels,
+                engine.cfg.state_end_token_id,
+                engine.cfg.readout_token_id,
+            ));
+        }
         None
     }
 
@@ -1444,6 +1606,20 @@ impl Engine {
                 label_weights_f32,
                 label_token_ids.len(),
             )?;
+            return Ok((
+                logits,
+                input_ids.len(),
+                engine.cfg.temp_choice,
+                engine.cfg.temp_score,
+                engine.cfg.temp_noul,
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::NemotronDecision(engine), .. } = &mut self.backend {
+            let layout = model::nemotron_decision::DecisionAttnLayoutKind::from_env();
+            let (input_ids, pos_ids, segs, readouts) =
+                model::nemotron_decision::pack_decision_batch(layout, state_ids, suffixes);
+            let logits = engine.eval_readout_candidate_logits(&input_ids, &pos_ids, &segs, &readouts)?;
             return Ok((
                 logits,
                 input_ids.len(),
@@ -1721,6 +1897,10 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => {} // sequential fallback below
             }
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::NemotronH { runner, .. }, .. } = &mut self.backend {
+            return runner.eval_logits_batch(prefix, suffixes);
         }
         let mut out = Vec::with_capacity(suffixes.len());
         let mut total_cached = 0usize;
