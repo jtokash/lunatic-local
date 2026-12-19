@@ -21,6 +21,7 @@ gguf = { path = "../gguf" }
 model = { path = "../model", default-features = false }
 quant = { path = "../quant" }
 sidecar = { path = "../sidecar" }
+tokenizer = { path = "../tokenizer" }
 cudarc = { workspace = true, optional = true }
 
 [dev-dependencies]

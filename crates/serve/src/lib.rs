@@ -257,6 +257,7 @@ pub enum ModelDialect {
     Flint,
     Inkling,
     Mistral,
+    NemotronDecision,
 }
 
 #[cfg(feature = "vulkan")]
@@ -283,17 +284,24 @@ pub enum ModelGraph {
     Qwen35(model::qwen35_gpu::Qwen35Gpu, usize),
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Flint(model::flint_gpu::FlintGpu),
+    NemotronH(Box<model::nemotron_h_gpu::NemotronHGpu>, bool),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
+    NemotronDecision {
+        engine: Box<model::nemotron_decision_gpu::NemotronDecisionGpu>,
+        label_token_ids: Vec<u32>,
+        label_weights_f32: Vec<f32>,
+    },
 }
 
 pub enum Backend {
     #[cfg(feature = "vulkan")]
     Vulkan {
-        g: gguf::Gguf,
-        sc: sidecar::Sidecar,
-        gpu: vk::Gpu,
+        // Rust drops fields in order: recorded commands and buffers need the device and mappings alive.
         graph: ModelGraph,
         vision: Option<Mutex<VisionSlot>>,
+        gpu: vk::Gpu,
+        sc: sidecar::Sidecar,
+        g: gguf::Gguf,
     },
     #[cfg(feature = "cuda")]
     Cuda(CudaGraph),
@@ -795,7 +803,28 @@ impl Engine {
             let gpu = vk::Gpu::new()?;
             let tok = Arc::new(Tokenizer::from_gguf(&g)?);
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
-            let (graph, extra_stops) = if arch == "inkling2_loop" {
+            let (graph, extra_stops) = if model::nemotron_decision::is_nemotron_decision_gguf(&g) {
+                let cfg = model::nemotron_decision::NemotronDecisionConfig::from_gguf(&g)?;
+                let mut label_token_ids = Vec::with_capacity(cfg.labels.len());
+                for lbl in &cfg.labels {
+                    let ids = tok.encode_no_special(lbl)?;
+                    if ids.len() != 1 {
+                        bail!("Nemotron-3.5-Decision label {lbl:?} tokenized to {} tokens (expected 1)", ids.len());
+                    }
+                    label_token_ids.push(ids[0]);
+                }
+                let label_weights_f32 =
+                    model::nemotron_decision_gpu::read_decision_output_rows(&g, &cfg, &label_token_ids)?;
+                let nd_gpu = model::nemotron_decision_gpu::NemotronDecisionGpu::new(&g, &cfg, &sc, &gpu)?;
+                (
+                    ModelGraph::NemotronDecision {
+                        engine: Box::new(nd_gpu),
+                        label_token_ids,
+                        label_weights_f32,
+                    },
+                    Vec::new(),
+                )
+            } else if arch == "inkling2_loop" {
                 let eff_nd = if n_draft == usize::MAX { 3 } else { n_draft };
                 let cfg = model::inkling::InklingConfig::from_gguf(&g)?;
                 let auto_ds = if draft_path.is_none() && eff_nd > 0 {
@@ -864,6 +893,46 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Qwen4(q4, final_nd), stops)
+            } else if arch == "nemotron_h" || arch == "nemotron_h_moe" {
+                let cfg = model::nemotron_h::NemotronHConfig::from_gguf(&g)?;
+                let use_mtp = n_draft > 0;
+                let ext_mtp_path = if use_mtp && !cfg.has_inline_mtp {
+                    draft_path
+                        .map(Path::to_path_buf)
+                        .or_else(|| model::nemotron_h::discover_mtp_gguf(model))
+                } else {
+                    None
+                };
+                let ext_mtp_loaded = if let Some(ref mp) = ext_mtp_path {
+                    let msc_path = mp.with_extension("qsc");
+                    let mg = gguf::Gguf::open(mp)?;
+                    let align: u64 = if cfg!(target_os = "macos") { 16384 } else { 4096 };
+                    let msc = match sidecar::Sidecar::open(&msc_path) {
+                        Ok(s) if !s.needs_rebuild(&mg) && s.header().align >= align => s,
+                        _ => {
+                            sidecar::build(&mg, &msc_path, align)?;
+                            sidecar::Sidecar::open(&msc_path)?
+                        }
+                    };
+                    Some((mg, msc))
+                } else {
+                    None
+                };
+                let nh = model::nemotron_h_gpu::NemotronHGpu::new(
+                    &g,
+                    &cfg,
+                    &sc,
+                    &gpu,
+                    ctx,
+                    ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                )?;
+                let mut stops = Vec::new();
+                if let Ok(v) = tok.encode("<|im_end|>") {
+                    if v.len() == 1 {
+                        stops.push(v[0]);
+                    }
+                }
+                (ModelGraph::NemotronH(Box::new(nh), use_mtp), stops)
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
                 let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -892,20 +961,30 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
-            } else if arch == "qwen35moe" || (arch == "qwen35" && gpu.coopmat.supported && gpu.coopmat.f16_m == 8) {
+            } else if arch == "qwen35moe" || (arch == "qwen35" && model::qwen35_gpu::Qwen35Gpu::supports_prefill(&gpu)) {
                 let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
                 // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode
-                // (while still getting full XMX CoopMat prefill + prefix cache!). Explicit `--n-draft N` always overrides.
+                // Explicit --draft selects the Wave32 block drafter instead of embedded MTP.
+                let df = draft_path.filter(|_| gpu.coopmat.f16_m == 16 && n_draft > 0);
                 let dense_iq4xs = !cfg.is_moe()
                     && sc.tensor("blk.0.ffn_gate.weight").is_some_and(|e| e.canonical.name().starts_with("IQ"));
                 let eff_nd = if n_draft == usize::MAX {
-                    if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
+                    if df.is_some() {
+                        // Amortize the large dense target sweep over a full draft block.
+                        if cfg.n_embd >= 4096 || std::env::var("LUNATIC_WEAVER").as_deref() == Ok("parallel") { 15 } else { 7 }
+                    } else if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
                 } else {
                     n_draft
                 };
-                let load_mtp = eff_nd > 0 && cfg.has_mtp_block();
+                let load_mtp = df.is_none() && eff_nd > 0 && cfg.has_mtp_block();
                 let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
-                let q35 = model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?;
+                let q35 = if let Some(path) = df {
+                    let model = model::qwen35_gpu::Qwen35Gpu::with_dflash(&g, &cfg, &sc, &gpu, ctx, path)?;
+                    eprintln!("lunatic-local: loaded Wave32 DFlash {}", path.display());
+                    model
+                } else {
+                    model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?
+                };
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {
@@ -918,7 +997,9 @@ impl Engine {
                 let qg = model::gpu::GpuDecode::new(&g, &cfg, &sc, &gpu, ctx)?;
                 (ModelGraph::Qwen(cfg, qg), Vec::new())
             };
-            let resolved_mmproj = if no_mmproj || arch == "flint" {
+            let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
+            let is_nh = matches!(graph, ModelGraph::NemotronH(..));
+            let resolved_mmproj = if no_mmproj || arch == "flint" || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -932,7 +1013,7 @@ impl Engine {
                     ModelGraph::Qwen35(q35, _) => q35.cfg.n_embd,
                     ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
-                    ModelGraph::Flint(_) => 0,
+                    ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
                 };
                 if cfg!(target_os = "macos") {
                     // Lazy UMA vision residency: validate header & `proj_dim` now (<1 ms, 0 MB GPU wired memory),
@@ -1054,6 +1135,13 @@ impl Engine {
                     if let ModelGraph::Inkling(_, ds) = graph {
                         return format!("{rt} ({})", if ds.is_some() { "dspark" } else { "plain" });
                     }
+                    if let ModelGraph::NemotronH(nh, use_mtp) = graph {
+                        let spec = if *use_mtp && nh.has_mtp() { "mtp" } else { "plain" };
+                        return format!("{rt} (nemotron_h/{spec})");
+                    }
+                    if matches!(graph, ModelGraph::NemotronDecision { .. }) {
+                        return format!("{rt} (nemotron-decision)");
+                    }
                     return rt.into();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1063,6 +1151,13 @@ impl Engine {
                         if q4.dflash2.is_some() && *nd > 0 {
                             return "vulkan (dflash2+burst)".into();
                         }
+                    }
+                    if let ModelGraph::NemotronH(nh, use_mtp) = graph {
+                        let spec = if *use_mtp && nh.has_mtp() { "mtp" } else { "plain" };
+                        return format!("vulkan (nemotron_h/{spec})");
+                    }
+                    if matches!(graph, ModelGraph::NemotronDecision { .. }) {
+                        return "vulkan (nemotron-decision)".into();
                     }
                     "vulkan".into()
                 }
@@ -1080,9 +1175,10 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
                 ModelGraph::Qwen35Metal(qm) => qm.has_dflash(),
-                ModelGraph::Qwen35(q35, nd) => q35.has_mtp && *nd > 0,
+                ModelGraph::Qwen35(q35, nd) => (q35.has_mtp || q35.has_dflash()) && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => (q4.dflash2.is_some() || q4.has_mtp) && *nd > 0,
-                ModelGraph::Flint(_) => false,
+                ModelGraph::Flint(_) | ModelGraph::NemotronDecision { .. } => false,
+                ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -1136,8 +1232,25 @@ impl Engine {
         }
     }
 
+    pub fn is_nemotron_decision(&self) -> bool {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::NemotronDecision { .. }),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda(_) => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn is_decision_only(&self) -> bool {
+        self.is_nemotron_decision()
+    }
+
     pub fn model_dialect(&self) -> ModelDialect {
-        if self.tok.is_tekken() {
+        if self.is_nemotron_decision() {
+            ModelDialect::NemotronDecision
+        } else if self.tok.is_tekken() {
             ModelDialect::Mistral
         } else if self.is_inkling() {
             ModelDialect::Inkling
@@ -1146,6 +1259,54 @@ impl Engine {
         } else {
             ModelDialect::Qwen
         }
+    }
+
+    pub fn nemotron_decision_meta(&self) -> Option<(&[String], Option<u32>, u32)> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { graph: ModelGraph::NemotronDecision { engine, .. }, .. } = &self.backend {
+            return Some((
+                &engine.cfg.labels,
+                engine.cfg.state_end_token_id,
+                engine.cfg.readout_token_id,
+            ));
+        }
+        None
+    }
+
+    #[allow(unused_variables)]
+    pub fn eval_nemotron_decision_batch(
+        &mut self,
+        state_ids: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize, f32, f32, f32)> {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan {
+            gpu,
+            graph: ModelGraph::NemotronDecision { engine, label_token_ids, label_weights_f32 },
+            ..
+        } = &mut self.backend
+        {
+            let layout = model::nemotron_decision::DecisionAttnLayoutKind::from_env();
+            let (input_ids, pos_ids, segs, readouts) =
+                model::nemotron_decision::pack_decision_batch(layout, state_ids, suffixes);
+            let logits = engine.eval_readout_candidate_logits(
+                gpu,
+                &input_ids,
+                &pos_ids,
+                &segs,
+                &readouts,
+                label_weights_f32,
+                label_token_ids.len(),
+            )?;
+            return Ok((
+                logits,
+                input_ids.len(),
+                engine.cfg.temp_choice,
+                engine.cfg.temp_score,
+                engine.cfg.temp_noul,
+            ));
+        }
+        bail!("eval_nemotron_decision_batch called on non-NemotronDecision engine")
     }
 
     /// True when the active engine has a vision encoder (`mmproj`) loaded.
@@ -1220,7 +1381,7 @@ impl Engine {
                         text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
                     }
                 }
-                ModelDialect::Flint => {}
+                ModelDialect::Flint | ModelDialect::NemotronDecision => {}
                 ModelDialect::Mistral => {
                     text_strs[i].push_str("[IMG]");
                 }
@@ -1264,6 +1425,10 @@ impl Engine {
                     ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                     ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
+                    ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
+                    ModelGraph::NemotronDecision { .. } => {
+                        anyhow::bail!("model is a decision-only model and does not support vision or generation")
+                    }
                 };
             }
             #[allow(unreachable_patterns)]
@@ -1309,6 +1474,10 @@ impl Engine {
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
+                    ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
+                    ModelGraph::NemotronDecision { .. } => {
+                        anyhow::bail!("model is a decision-only model and does not support vision or generation")
+                    }
                 };
             }
             #[allow(unreachable_patterns)]
@@ -1328,6 +1497,7 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
+                ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
                 ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g, prefix, dspark.as_mut()),
                 _ => Ok(0),
             },
@@ -1350,13 +1520,50 @@ impl Engine {
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
+                ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
+                ModelGraph::NemotronDecision { .. } => {
+                    anyhow::bail!("model is a decision-only model and does not support next-token generation")
+                }
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda(runner) => runner.eval_logits(ids),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
+    }
+
+    /// Evaluate multiple independent `suffixes` sharing a common `prefix` in a segmented forward sweep when supported.
+    /// Falls back sequentially to `eval_logits` on architectures/backends without segmented batching.
+    pub fn eval_logits_batch(&mut self, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        anyhow::ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        #[cfg(feature = "vulkan")]
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Vulkan { g, gpu, graph, .. } = &mut self.backend {
+            match graph {
+                ModelGraph::Qwen4(q4, _) => return q4.eval_logits_batch(gpu, prefix, suffixes),
+                ModelGraph::Qwen35(q35, _) => return q35.eval_logits_batch(gpu, prefix, suffixes),
+                ModelGraph::Qwen35Metal(qm) => return qm.eval_logits_batch(gpu, g, prefix, suffixes),
+                ModelGraph::Flint(fl) => return fl.eval_logits_batch(gpu, prefix, suffixes),
+                ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g, prefix, suffixes),
+                ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
+                ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
+            }
+        }
+        let mut out = Vec::with_capacity(suffixes.len());
+        let mut total_cached = 0usize;
+        for suf in suffixes {
+            let mut full_ids = Vec::with_capacity(prefix.len() + suf.len());
+            full_ids.extend_from_slice(prefix);
+            full_ids.extend_from_slice(suf);
+            let (logits, hit) = self.eval_logits(&full_ids)?;
+            total_cached += hit;
+            out.push(logits);
+        }
+        Ok((out, total_cached))
     }
 
     pub fn is_stop_token(&self, t: u32) -> bool {
@@ -1454,7 +1661,7 @@ impl Engine {
                         }
                         ModelGraph::Qwen35(q35, nd) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && model::suffix::suffix_enabled() {
+                            if greedy && !q35.has_dflash() && model::suffix::suffix_enabled() {
                                 q35.set_prediction_tokens(prediction_tokens);
                                 if !shadow_views.is_empty() {
                                     q35.set_shadow_views(shadow_views.to_vec());
@@ -1468,14 +1675,24 @@ impl Engine {
                                     }
                                 }
                             }
-                            let use_mtp = greedy && q35.has_mtp && *nd > 0;
-                            let prefix = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
-                            cached = prefix;
-                            let suffix = &ids[prefix..];
-                            if use_mtp {
-                                let _ = q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                            let sample_draft = std::env::var("LUNATIC_SPEC_SAMPLE").as_deref() == Ok("1");
+                            if *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
+                                && (greedy || sample_draft) && !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
+                                && std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1") {
+                                q35.generate_adaptive(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                cached = q35.last_prefix_hit;
+                            } else if q35.has_dflash() && (greedy || sample_draft) {
+                                q35.generate_dflash(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                cached = q35.last_prefix_hit;
                             } else {
-                                let _ = q35.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                                let use_mtp = greedy && q35.has_mtp && *nd > 0;
+                                cached = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                                let suffix = &ids[cached..];
+                                if use_mtp {
+                                    q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                                } else {
+                                    q35.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                                }
                             }
                         }
                         ModelGraph::Qwen4(q4, nd) => {
@@ -1512,7 +1729,7 @@ impl Engine {
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && model::suffix::suffix_enabled() {
+                            if greedy && model::flint_gpu::FlintGpu::suffix_enabled(gpu) {
                                 fl.set_prediction_tokens(prediction_tokens);
                                 if !shadow_views.is_empty() {
                                     fl.set_shadow_views(shadow_views.to_vec());
@@ -1531,6 +1748,17 @@ impl Engine {
                             let suffix = &ids[prefix..];
                             let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
+                        ModelGraph::NemotronH(nh, use_mtp) => {
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            if greedy && *use_mtp {
+                                nh.set_prediction_tokens(prediction_tokens.map(|p| p.to_vec()));
+                            } else {
+                                nh.set_prediction_tokens(None);
+                            }
+                            let (_, c) = nh.generate_stream(gpu, ids, max_new, *use_mtp, sample, &mut s)?;
+                            nh.set_prediction_tokens(None);
+                            cached = c;
+                        }
                         ModelGraph::Inkling(ig, dspark) => {
                             // Prefix restore/reset happens inside generate_stream(_spec).
                             // DSpark serves both greedy (argmax verify) and T > 0 (exact
@@ -1541,6 +1769,9 @@ impl Engine {
                                 let _ = ig.generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
                             }
                             cached = ig.last_prefix_len();
+                        }
+                        ModelGraph::NemotronDecision { .. } => {
+                            anyhow::bail!("model is a decision-only model and does not support text generation");
                         }
                     }
                     let _ = sc;
@@ -1702,6 +1933,18 @@ pub fn run_generation(
     })
 }
 
+/// A lost GPU device cannot recover: without this, every later request returns an
+/// empty 200 while `/health` still reports ok, so no supervisor ever restarts us.
+fn exit_if_device_lost(e: &anyhow::Error) {
+    #[cfg(feature = "vulkan")]
+    if ::vk::is_device_lost(e) {
+        eprintln!("lunatic: Vulkan device lost; exiting so a supervisor can restart the server");
+        std::process::exit(70);
+    }
+    #[cfg(not(feature = "vulkan"))]
+    let _ = e;
+}
+
 pub struct QueuedGenReq {
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
@@ -1722,7 +1965,7 @@ pub struct QueuedGenReq {
 /// One stderr line per finished request (no request content): caller, prompt and cached tokens, first-token and total
 /// milliseconds, tokens generated. `gone`: nobody was reading any more (the client left, or the handler matched a
 /// text stop), so the run stopped at its next prefill chunk or token.
-pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, gen: usize, total_ms: u128,
+pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, r#gen: usize, total_ms: u128,
                  gone: bool) -> String {
     let first = first_ms.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
     let gone = if gone { " gone=1" } else { "" };
@@ -1979,6 +2222,7 @@ pub fn drain_generation_queue(
                 if let Err(e) = res {
                     if !gone {
                         eprintln!("multimodal chat error: {e:#}");
+                        exit_if_device_lost(&e);
                     }
                 }
                 continue;
@@ -2007,6 +2251,10 @@ pub fn drain_generation_queue(
             );
             let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
             let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
+            if let Err(ref e) = res {
+                eprintln!("lunatic: generation failed: {e:#}");
+                exit_if_device_lost(e);
+            }
             eprintln!("{}", done_line(unix_ms(), &item.agent, item.ids.len(), cached, first_tok, n_gen, t_run.elapsed().as_millis(), gone));
             if res.is_ok() {
                 if let Some(ref c_out) = item.cached_out {

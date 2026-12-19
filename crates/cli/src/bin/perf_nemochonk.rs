@@ -379,13 +379,8 @@ fn main() -> Result<()> {
 
             if verify_parity {
                 // Verify 100% lossless speculative + cache-ring parity across T1, T2 (append), and T3 (branch)
-                // by re-running the same 3-turn trajectory with MTP & 5-gram context bursting disabled (`M = 1` oracle)!
-                std::env::set_var("LUNATIC_NO_CTX_BURST", "1");
-                runner.set_mtp_depth(Some(0)); // force M=1 decode steps while keeping identical chunk boundaries
-                let saved_mtp_opt = runner.has_draft();
-                let _ = saved_mtp_opt;
-                // Or compare `chunk <= 8` exact cold T2 when chunk <= 8:
                 if chunk <= 16 {
+                    runner.set_mtp_depth(Some(0));
                     runner.clear_prefix_cache();
                     runner.reset()?;
                     let mut asst2_cold = Vec::with_capacity(gen_len);
@@ -393,7 +388,6 @@ fn main() -> Result<()> {
                         asst2_cold.push(t);
                         true
                     })?;
-                    std::env::remove_var("LUNATIC_NO_CTX_BURST");
                     runner.set_mtp_depth(n_draft.filter(|&d| d > 0));
                     if asst2_hit != asst2_cold {
                         bail!(
@@ -404,9 +398,6 @@ fn main() -> Result<()> {
                         );
                     }
                     println!("  [PARITY OK @ CTX={target_c}] Warm Append Turn 2 matches Cold Turn 2 100% token-for-token!");
-                } else {
-                    std::env::remove_var("LUNATIC_NO_CTX_BURST");
-                    runner.set_mtp_depth(n_draft.filter(|&d| d > 0));
                 }
             }
         }

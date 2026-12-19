@@ -2,7 +2,11 @@
 
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub mod asr;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+pub mod asr_http;
 pub mod budget;
+pub mod catalog;
+pub mod probe;
 
 pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
@@ -14,17 +18,24 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--version",
     "-V",
     "--no-draft",
+    "--stdin-jsonl",
     "--no-mmproj",
     "--bf16",
     "--kv-bf16",
     "--kv-fp8",
     "--ple-gpu",
     "--ple-cpu",
+    "--all-quants",
+    "--all",
+    "--json",
+    "--leading-space-words",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelpTopic {
     Overview,
+    Catalog,
+    Probe,
     Serve,
     Info,
     Bench,
@@ -34,6 +45,8 @@ pub enum HelpTopic {
 
 fn topic_from_cmd(cmd: &str) -> Option<HelpTopic> {
     match cmd {
+        "catalog" => Some(HelpTopic::Catalog),
+        "probe" => Some(HelpTopic::Probe),
         "serve" => Some(HelpTopic::Serve),
         "info" => Some(HelpTopic::Info),
         "bench" => Some(HelpTopic::Bench),
@@ -62,17 +75,19 @@ pub fn render_help(topic: HelpTopic) -> String {
         HelpTopic::Overview => format!(
             "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
 Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86 (Linux)
-Architectures: qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, inkling2_loop, flint, mmproj ViT
+Architectures: qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
 
 USAGE:
   lunatic-local <COMMAND> [OPTIONS]
 
 COMMANDS:
+  probe [OPTIONS]                 Detect this machine's hardware & list runnable models/quantizations (LLM & ASR)
+  catalog [OPTIONS]               List all supported hardware targets, models (LLM & ASR) & quantizations
   serve <model.gguf | ckpt_dir>   Start the local HTTP server (OpenAI, Anthropic & SystemOne APIs)
   info <model.gguf>               Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
-  transcribe <model_dir> <wav>    Speech to text with Cohere or Nemotron ASR (CUDA / RDNA Vulkan / Metal)
+  transcribe <model_dir> <wav>    Speech to text with Cohere, Nemotron or Whisper
   help [command]                  Show general help or detailed help for a specific command
 
 GLOBAL OPTIONS:
@@ -85,7 +100,8 @@ KEY `serve` OPTIONS:
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
-  --draft <PATH>                  Draft GGUF or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
+  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
+                                  DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
@@ -109,6 +125,16 @@ HTTP ENDPOINTS (`lunatic-local serve`):
   POST /v1/decisions              OpenAI Decisions API (`predicate`, `choice`, `score`) with shared-prefix caching
 
 EXAMPLES:
+  # Detect this machine's GPU/RAM and see which LLMs & ASR models can run here
+  lunatic-local probe
+  lunatic-local probe --ctx 16384 --json
+
+  # Browse all supported hardware targets, models, and quantizations
+  lunatic-local catalog
+  lunatic-local catalog --hardware apple-silicon --type llm
+  lunatic-local catalog --hardware intel-arc --type asr
+  lunatic-local probe --type asr --json
+
   # Check memory footprint for 8K context before serving
   lunatic-local info Qwen3.5-4B-IQ4_XS.gguf --ctx 8192
 
@@ -126,6 +152,46 @@ EXAMPLES:
 See `AGENTS.md` (included in release archives) for complete HTTP JSON schemas and automation patterns.
 "
         ),
+        HelpTopic::Catalog => format!(
+            "{ver} — `catalog` command
+
+USAGE:
+  lunatic-local catalog [OPTIONS]
+
+DESCRIPTION:
+  Lists all supported hardware targets (macOS & Linux), all supported models grouped by type
+  (LLM and ASR), and the relevant/recommended quantizations for each (hardware, model) pair.
+
+OPTIONS:
+  --hardware <ID>                 Filter by hardware target ID or name substring
+                                  (e.g. apple-silicon, nvidia-blackwell, nvidia-dgx-spark,
+                                   nvidia-ampere, amd-rdna-apu, amd-rdna-dgpu, intel-arc)
+  --type <llm|asr>                Filter by model type
+  --model <NAME>                  Filter by model ID or name substring
+  --all-quants                    Include the 23-format .qsc summary for LLMs only
+  --json                          Emit machine-readable JSON
+"
+        ),
+        HelpTopic::Probe => format!(
+            "{ver} — `probe` command
+
+USAGE:
+  lunatic-local probe [OPTIONS]
+
+DESCRIPTION:
+  Detects the current machine's OS, CPU, system RAM, GPUs (Apple Silicon Metal, NVIDIA CUDA
+  multi-GPU / DGX Spark UMA, AMD RDNA Vulkan RADV, Intel Arc Vulkan ANV), and effective GPU
+  memory budget, then estimates which catalog presets fit. This is not an installed-model scan.
+  Vulkan ASR also requires compatible subgroup sizes and FP16 cooperative matrix tiles.
+
+OPTIONS:
+  --ctx <TOKENS>                  Context length for LLM fit estimate [default: 8192]
+  --slots <N>                     Concurrent KV slots for fit estimate [default: 1]
+  --type <llm|asr>                Filter output by model type
+  --all                           Also display models/quantizations that exceed memory (with shortfall)
+  --json                          Emit machine-readable JSON (ideal for agents & automation)
+"
+        ),
         HelpTopic::Serve => format!(
             "{ver} — `serve` command
 
@@ -136,6 +202,9 @@ DESCRIPTION:
   Loads a GGUF checkpoint (automatically building or reusing a lossless page-aligned `<model>.qsc`
   sidecar) or a HuggingFace safetensors directory (CUDA) and starts an HTTP/1.1 server exposing
   OpenAI, Anthropic, and SystemOne decision endpoints.
+  For a speech checkpoint directory, serves /v1/audio/transcriptions instead. Whisper Large v3
+  (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
+  ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>.
 
 OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
@@ -146,7 +215,8 @@ OPTIONS:
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
-  --draft <PATH>                  Draft GGUF or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
+  --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
+                                  DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
@@ -208,17 +278,20 @@ OPTIONS:
 
 USAGE:
   lunatic-local transcribe <model_dir> <audio.wav> [OPTIONS]
+  lunatic-local transcribe <model_dir> --stdin-jsonl [OPTIONS]
 
 MODELS:
-  Cohere Transcribe 2.0 Nano / Full or NVIDIA Nemotron 3.5 ASR Streaming 0.6B
-  Requires NVIDIA CUDA, AMD RDNA 3/3.5 WMMA or Apple Silicon Metal.
+  Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B,
+  and Whisper Large v3 / Turbo on NVIDIA CUDA, Intel Arc XMX, AMD RDNA WMMA
+  or Apple Silicon Metal.
 
 OPTIONS:
   --device <N>        Select a CUDA device
   --lang <code>       Language hint, e.g. en or de
   --quant <format>    q4_1 (default), q4_0, q5_0, q8_0, f16, bf16
+                      Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
-  --max-tokens <N>    Cohere: maximum generated tokens per chunk (default 448)
+  --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
 "
         ),
         HelpTopic::Bench => format!(

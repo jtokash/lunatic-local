@@ -11,8 +11,10 @@ A `lunatic-local` release archive contains:
 | File | Purpose |
 |---|---|
 | `lunatic-local` | Primary CLI & HTTP/1.1 inference + calibrated decision server (`/v1/models`, `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/systemone`, `/v1/decisions`). |
+| `lunatic-local transcribe` / `serve <asr_dir>` | Speech CLI, JSONL worker or persistent HTTP server using a local Hugging Face checkpoint directory. |
 | `perf_graph` *(macOS)* | Direct Metal 4 benchmark & speculative decoding runner (`--pp`, `M=1` decode, `--lookup`, `--dflash` + 2-branch Weaver tree). |
 | `perf_inkling` | Inkling-2-Mini CUDA / Vulkan / Metal benchmark, parity & perplexity harness. |
+| `perf_nemotron` | Nemotron 3 / 3.5 Hybrid (`nemotron_h`, `nemotron_h_moe`) benchmark, CPU parity, MTP equivalence & perplexity harness. |
 | `AGENTS.md` | This agent operational guide and exact HTTP/CLI schema reference. |
 | `README.md` | Architecture overview and hardware benchmark tables. |
 | `LICENSE` / `NOTICE` | Apache License 2.0 & attribution notice (`Copyright 2026 LunaRoute, Inc.`). |
@@ -20,8 +22,24 @@ A `lunatic-local` release archive contains:
 ### Supported Backends & Model Architectures (Auto-Detected)
 - **macOS (`aarch64-apple-darwin`, `macOS 15.0+`, Apple Silicon M1, M2, M3, M4 & M5+):** Zero external dependencies (links only Apple system frameworks). Uses native **Metal 4** (`MTL4CommandQueue` + `MTL4ArgumentTable` + `MTLResidencySet`) on macOS 26+ and **Metal 3 + `MTLResidencySet`** on macOS 15 across `MTLGPUFamilyApple7..Apple10` (with portable bitwise `BF16` for M1/M2 and opt-in `LUNATIC_ENABLE_NAX=1` Metal 4 `matmul2d` cooperative-tensor dispatch for M5+).
 - **Linux (`x86_64-unknown-linux-gnu`, `glibc >= 2.35`):** Dynamically `dlopen`s **NVIDIA CUDA** (`sm_120a` Blackwell & `sm_86` Ampere, `TP=1` or PCIe `TP=2`, zero `cuBLAS`/`NCCL`) or **Vulkan 1.3** (Intel Xe2/Xe3 XMX, AMD RDNA 3/3.5 WMMA).
-- **Model Families & Quantizations:** `nemochonk` (`mistralai/NemoChonk-Nano-95B-A7B-Preview` / Mistral 5 Nano native consolidated `consolidated-*.safetensors` + `params.json` + Tekken v15 `tekken.json` directory on CUDA `sm_120a` with built-in depth-3 `MTP` and up to `1M` context), `qwen35` (Qwen 3.5 / 3.8 dense, auto-discovering sibling `*dflash*.gguf`), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp` (single-file or `-00001-of-0000N.gguf` multi-shard, auto-discovering sibling or `MTP/dflash-*.gguf` block-8 **DFlash 2** drafters and `mtp-*.gguf` heads, plus `BurstEdit` / OpenAI `"prediction"` and `T > 0` speculative rejection sampling), `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), and `flint` (RecursiveSI Flint v1.1) across all 23 canonical `.qsc` formats (`BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`).
+- **Model Families & Quantizations:** `nemochonk` (`mistralai/NemoChonk-Nano-95B-A7B-Preview` / Mistral 5 Nano native consolidated `consolidated-*.safetensors` + `params.json` + Tekken v15 `tekken.json` directory on CUDA `sm_120a` with built-in depth-3 `MTP` and up to `1M` context), `qwen35` (Qwen 3.5 / 3.8 dense, auto-discovering sibling `*dflash*.gguf`), `qwen35moe` (Qwen 3.5 / 3.6 MoE), `qwen4` / `qwen4exp` (single-file or `-00001-of-0000N.gguf` multi-shard, auto-discovering sibling or `MTP/dflash-*.gguf` block-8 **DFlash 2** drafters and `mtp-*.gguf` heads, plus `BurstEdit` / OpenAI `"prediction"` and `T > 0` speculative rejection sampling), `nemotron_h` / `nemotron_h_moe` (**Nemotron-3-Nano-4B**, **Nemotron-3.5-Lightning-30B-A3B**, **Nemotron-3.5-Super-120B-A12B** LatentMoE; hybrid Mamba-2 SSM + NoPE GQA + ReLU² Dense/MoE/LatentMoE, inline `blk.N.nextn.*` or auto-discovered external `mtp-*.gguf` MTP speculative decoding with dual-bank Mamba-2 rollback, and segmented `eval_logits_batch` across `/v1/decisions` & `/v1/systemone`), `mistral3` (**Nemotron-3.5-Decision-8B** bidirectional encoder with `is_causal=false`, decision-only surfaces `["decisions", "systemone"]`, exact batch invariance `BAT = 0.00000000`, and optional `LUNATIC_NEMOTRON_DECISION_LAYOUT=state_sees_no_questions` for ~3.3× lower latency), `inkling2_loop` (Thinking Machines Inkling-2-Mini GGUF or native HF safetensors directory on CUDA), and `flint` (RecursiveSI Flint v1.1) across all 23 canonical `.qsc` formats (`BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`, `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, `IQ1_S`).
 - **Multimodal Vision (`mmproj`):** Automatically discovers a sibling `mmproj*.gguf` in the same directory as `<model.gguf>` (or pass `--mmproj <path>` / `--no-mmproj`), enabling image inputs across `/v1/chat/completions`, `/v1/messages`, `/v1/systemone`, and `/v1/decisions`.
+
+### Speech recognition (ASR)
+
+For speech, use a **checkpoint directory** with `config.json`, tokenizer and safetensors, not a GGUF file. Keep Nemotron's `processor_config.json`. Do not run GGUF `info` on these directories.
+
+```bash
+./lunatic-local catalog --hardware intel-arc --type asr --json
+./lunatic-local probe --type asr --json
+./lunatic-local transcribe models/cohere-transcribe-2.0-nano audio.wav --lang en
+./lunatic-local serve models/whisper-large-v3 --host 127.0.0.1 --port 8080 --quant q4_1
+```
+
+- `catalog` is a static list of presets, not a scan of installed checkpoints. `probe` checks hardware and estimates memory including scratch. Use `models.asr[]` rows with `runnable: true`; `--all` includes oversized presets but cannot enable unsupported kernels. Check actual free memory separately. The CLI and server default to `q4_1`.
+- Metal, NVIDIA CUDA, Intel XMX (SIMD16 plus SIMD32) and AMD WMMA (Wave32) run Cohere Transcribe 2.0 Nano / Full, Nemotron 3.5 ASR Streaming 0.6B and Whisper Large v3 Turbo / Large v3. `--device` selects a CUDA ordinal; Vulkan uses physical device zero.
+- Poll `GET /health`, then check `GET /v1/models` for `data[0].surfaces`. Send multipart `file` and optional `language` to `POST /v1/audio/transcriptions`. Only full Whisper Large v3 supports `POST /v1/audio/translations` to English; do not infer support from the Whisper family name. Other checkpoints return HTTP 400 for translation.
+- Reuse checkpoint-local `.lunatic-*.asrc` packed weights. Cache files are per quantization, not audio or transcript storage. `LUNATIC_ASR_CACHE=0` bypasses reads and writes. GGUF `.qsc` instructions below apply to language models, not speech.
 
 ### The `.qsc` Sidecar Cache Invariant
 - On first load of `<model>.gguf`, `lunatic-local` writes a lossless sibling `<model>.qsc` cache (`16384`-byte page-aligned on macOS UMA, `4096`-byte aligned on Linux) separating quantized codes and scale parameters for zero-copy GPU import.
@@ -35,14 +53,18 @@ A `lunatic-local` release archive contains:
 
 ## 2. Recommended Agent Workflow (Step-by-Step)
 
-### Step 1: Discover CLI Options & Verify Version
+### Step 1: Probe Hardware & Discover Runnable Models (`lunatic-local probe` / `catalog`)
+Before selecting or downloading a model on an unfamiliar machine, run `probe` to detect the exact hardware (Apple Silicon unified memory + Metal working set, NVIDIA CUDA GPU count/SM/VRAM, or AMD/Intel Vulkan GPU + UMA/TTM memory) and see which LLM and ASR models + quantizations actually fit:
 ```bash
 ./lunatic-local --version
-./lunatic-local --help
-./lunatic-local serve --help
+./lunatic-local probe              # human-readable table of detected hardware & runnable LLMs/ASR
+./lunatic-local probe --json       # machine-readable JSON (best for agents/orchestrators)
+./lunatic-local probe --ctx 16384  # test fit at a larger context window
+./lunatic-local catalog            # browse all supported hardware targets, models & quantizations
+./lunatic-local probe --type asr    # speech only; --ctx and --slots are LLM settings
 ```
 
-### Step 2: Check Memory Budget Before Loading (`lunatic-local info`)
+### Step 2: Check Exact GGUF Memory Budget Before Loading (`lunatic-local info`)
 Always run `info` before `serve` on an unfamiliar machine or context size to confirm `total GiB` fits within `GPU heap GiB`:
 ```bash
 ./lunatic-local info /path/to/model.gguf --ctx 8192 --slots 1
@@ -88,6 +110,8 @@ curl -fsS http://127.0.0.1:8080/v1/models
 
 ### Step 4: Clean Shutdown
 Send `SIGTERM` (`kill "$SERVER_PID"`) when finished so GPU/UMA residency sets and sockets close cleanly.
+
+> **Maintainer / Agent Note (Catalog & Probe Parity):** Whenever a new model, model architecture, ASR backend, quantization profile, or hardware target is added to `lunatic-local`, update `crates/cli/src/catalog.rs` (hardware targets, model specs, quantizations) and `crates/cli/src/probe.rs` (hardware detection / target matching) in the same change so `lunatic-local catalog` and `lunatic-local probe` remain accurate.
 
 ---
 
@@ -282,7 +306,7 @@ curl -fsS http://127.0.0.1:8080/v1/decisions \
 
 ---
 
-## 4. Direct CLI Speculative Decoding & Benchmarking (`perf_graph` / `perf_inkling`)
+## 4. Direct CLI Speculative Decoding & Benchmarking (`perf_graph` / `perf_inkling` / `perf_nemotron`)
 
 When benchmarking raw silicon speed or running standalone batch generation without HTTP:
 
@@ -317,4 +341,63 @@ Refactor the function below...<|im_end|>
 
 " \
   --n-gen 128
+```
+
+---
+
+## 5. Multi-Question Decision Batching (`eval_logits_batch`) — Contributor & Agent Guide
+
+The `/v1/systemone` and `/v1/decisions` endpoints score `Q` independent question suffixes sharing a common `prefix` (system prompt + context document). Instead of evaluating each `(prefix + suffix_q)` independently (`Q` separate forward passes, or `1` primed prefix pass + `Q` small prefill passes), modern GPU backends implement **read-only segmented prefill batching** via `eval_logits_batch(&mut self, ..., prefix, suffixes)`.
+
+### Core Architecture
+
+All `Q` suffixes are packed contiguously into a single sub-batch activation buffer `[sub_n, d_model]` (`sub_n = sum_q len(suffix_q)`), and processed **together** through shared dense GEMMs, MoE router/group-GEMM deduplication, norms, and residuals, while **attention and recurrent state ops isolate every segment**:
+
+1. **Prefix state read-only (`[0..prefix.len())`)**:
+   - The shared prefix is evaluated/restored ONCE before any sub-batch (`allow_exact = true`).
+   - All recurrent states (GDN SSM/conv1d in Qwen 3.5 / Qwen 4; SWA/full short-conv in Inkling 2 Mini) and prefix KV slots `[0..prefix.len())` are treated as **read-only initial conditions**.
+   - Every segment starts its recurrent recurrence cleanly from the saved prefix state (e.g., reloading prefix `conv_state` / SSM `h` whenever local segment offset == 0) and **never** writes modified recurrent state back to live prefix state buffers or prefix checkpoints.
+2. **Logical vs. physical KV & RoPE mapping**:
+   - Within segment `s` starting at packed offset `seg_off`, local token `local_t` (`0..seg_len`) has **logical position** `pos0 + local_t` (used for RoPE, causal mask `k_log <= pos0 + local_t`, relative bias `dist = q_log - k_log`, `tau(pos0 + local_t)`, and SWA window bounds).
+   - Suffix K/V writes go to **disjoint physical slots** `pos0 + seg_off + local_t` (or modulo ring size for SWA), mapped back inside attention via:
+     `k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0))`.
+   - Prefix KV entries `[0..pos0)` are shared across all segments at zero copy cost, and segments never see each other's tokens.
+3. **Final logit extraction without `[sub_n, vocab]` allocation**:
+   - Only the final token of each segment (`seg_off + seg_len - 1`) is copied into the single-token output head (`RMSNorm -> LM head -> logits`) so VRAM stays flat regardless of `Q`.
+
+### Per-Engine Implementation Summary
+
+| Engine | Target Architectures | Segmented Signal / Frame | Attention & Recurrence Isolation | Sub-batch Cap |
+| :--- | :--- | :--- | :--- | :--- |
+| `Qwen4Gpu` / `Qwen4Prefill` | Qwen 4 (`qwen4exp` hybrid GDN + sparse/full QSA + PLE) | `i_pf_frame[3] |= 0x4000_0000`, `n_segs = frame[5]`, `stab = frame[6]`, `frame[8..]` per-tok segment start flag + `mrope_mode = 2` | `qwen4_gdn_chunk` & `qwen4_pf_ops` (`PF_OP_GDN_CONV_SILU`, `PF_OP_PLE_CONV_ADD`, `PF_OP_IDX_K_POOL`) read-only at segment starts; `qwen4_qsa` (`QSA_OP_PREP`) + `qwen4_qsa_idx`; `qwen4_qsa_fa` / `qwen4_qsa_fa_sparse` `tgid.z = seg_idx` | `<= 512` (preserves `hc_sk`/`BM` schedule -> 100% parity) |
+| `Qwen35Gpu` / `Qwen35Prefill` | Qwen 3.5 / 3.8 Vulkan + macOS MoE (`qwen35moe`) | Same bit-30 `i_pf_frame` protocol | `qwen4_gdn_chunk` & `qwen4_pf_ops` read-only at segment starts; `qwen4_qsa_fa` `tgid.z = seg_idx` | `<= 511` (preserves `PF_MOE_BN_SMALL=32`) |
+| `Qwen35MetalEngine` / `GpuPrefill` | Qwen 3.5 / 3.8 dense on macOS Metal 4 (`qwen35`) | `i_frame` bit-30 frame (`elementwise.metal` `PF_GDN_AB_CONV` `a1=4`, `attn.metal` sentinel `pos=0xFFFFFFFE`) | `qwen4_gdn_chunk.metal` read-only `tgid.z`; `PF_ATTN_PREP_KV` `a0 |= seg_off << 16`; `attn.metal` `wg_id.z` | `pf.max_batch` |
+| `FlintGpu` / `FlPrefill` | RecursiveSI Flint (`flint`, SWA ring + NoPE global) | `i_pf_frame[3] |= 0x4000_0000`, `frame[8..]` = `pos_rope`, `stab = 8 + sub_n` | `flint_ops` (`FL_OP_QK_NORM_ROPE_KV`) writes physical `pos % kv_len` with `pos_rope`; `flint_attn` OP 2 `tgid.z = seg_idx` | `<= min(swa_free, 383)` (`swa_free = swa_ring_len - n_swa`; preserves `use_bn64=false`) |
+| `InklingGpu` / `PrefillPlan` | Inkling 2 Mini (`inkling2_loop`, SWA/full + short-conv + rel bias) | `ink_kv_prep` `has_dyn |= 4`, `OP_SHORT_CONV` `flags |= 32`, `ink_attn_prefill` `use_frame = 4` | `i_frame[1..=sub_n]` keeps exact `tau`; `i_frame[2048..]` holds `local_t` (mirrored into `conv_state[conv_meta_slot]`); `OP_SHORT_CONV` `flags & 8` commit skipped; `gl_WorkGroupID.z` / `wg_id.z = seg_idx` | `<= min(t_cap, 2047, swa_free)` |
+
+### 7 Non-Negotiable Contributor & Agent Invariants
+
+1. **Always zero unused frame header words (`frame[4..8]`) on unsegmented paths.**
+   GPU prefill buffers (`i_pf_frame` / `i_frame`) are reused across segmented and standard requests. Leaving stale `frame[5]` (`n_segs`) or `0x4000_0000` in `frame[3]` will corrupt subsequent single-turn chat or speculative verification passes.
+2. **Enforce SWA ring disjointness (`sub_n <= swa_ring_len - n_swa_win`).**
+   When `prefix.len() >= n_swa_win`, the oldest live prefix K/V sits at `(pos0 - n_swa_win) % ring_len`. Packing more than `swa_ring_len - n_swa_win` suffix tokens wraps the SWA ring and overwrites the tail of the prefix window! Always compute `swa_free` and either cap `eff_chunk_cap` or fall back to sequential `eval_logits` if `swa_free == 0`.
+3. **Never cross kernel reduction / tile-shape boundaries inside `eval_logits_batch`.**
+   GEMM/MoE tile shapes (`BM 32 vs 64`, `BN 32 vs 64`, `hc_sk 4 vs 1`) change FP16 accumulation trees. If changing `n_tok` crosses a dispatch-selection threshold relative to a single-question prefill (`BAT < 100.0` risk in `jevbench` calibration!), clamp the sub-batch token cap below the threshold (e.g., `<= 512` for Qwen 4, `<= 511` for Qwen 3.5, `<= 383` for Flint).
+4. **Keep prefix caches read-only during sub-batches and allow exact-prefix matching for priming/batching.**
+   `eval_logits()` and `generate_stream()` must still match **strict** prefixes (`l < prompt.len()`) so a final suffix remains to run the LM head, while `prime_prefix()` and `eval_logits_batch()` must allow **exact** matches (`l <= prefix.len()`, `allow_exact = true`) and preserve prefix KV / recurrent state across all sub-batches. For engines with optional speculative-draft snapshots (e.g. `InklingPrefixCache` + `DsparkGpu`), skip draft-less entries whenever a draft runner is active (`require_draft`) so `eval_logits_batch` cannot leave stale draft state.
+5. **Gate `prime_prefix` in `decisions.rs` on `eval_items.len() >= 2`.**
+   For a single question (`Q = 1`), eagerly priming + snapshotting the prefix only to run a 2-token prefill afterwards adds snapshot overhead with zero reuse.
+6. **Keep Metal (`.metal`) and Vulkan (`.comp`) shaders in strict lockstep.**
+   Both shader sets live in `crates/vk/{metal_shaders,shaders}/` and share the push-constant ABI and frame flags. Update **both** backends (plus WMMA variants such as `ink_attn_prefill_wmma.comp` and `flint_attn_wmma.comp`) whenever adding or modifying segmented ops, and verify both macOS Metal 4 (`cargo check --workspace --tests --locked --features metal`, which validates GLSL parse syntax in `crates/kernels/build.rs`) and Linux `glslc` / Vulkan compilation cleanly.
+7. **Always provide a safe sequential `eval_logits` fallback.**
+   Multi-slot configs (`n_seq_slots > 1`), empty prefixes, trailing/singleton work (`batch.len() == 1` on Flint/Inkling/`Qwen35MetalEngine`, or `q_sub = 1` still segmented on `Qwen4Gpu`/`Qwen35Gpu`), `suff_len > eff_cap`, architectures without prefill, and backends without segmented batching (e.g., `Backend::Cuda` unless explicitly implemented) must seamlessly fall back to sequential `eval_logits` and uniformly reject empty suffixes (`Err("empty suffix in eval_logits_batch")`).
+
+### Verification Checklist for Any New Model or Edit
+
+When adding or modifying `eval_logits_batch` on any backend, verify ALL FIVE invariants in a GPU test (see [crates/model/tests/qwen4_batch_parity.rs](crates/model/tests/qwen4_batch_parity.rs) and [crates/model/tests/all_engines_batch_parity.rs](crates/model/tests/all_engines_batch_parity.rs)):
+1. **Sequential parity**: batched logits vs. sequential `eval_logits(prefix ++ suffix_i)` within `< 1e-3` max abs diff (including segments `< 8`, `>= 8`, and `prefix.len() > n_swa` wrap for SWA models).
+2. **Order invariance**: reversing suffix order (`rev`) produces `0.000000` logit delta (proving zero cross-segment leakage).
+3. **Prefix immutability & multi-sub-batch consistency**: running multiple sub-batches does not corrupt `[0..prefix.len())` KV or recurrent state, and matching suffixes across sub-batches yield identical logits (`< 1e-5`).
+4. **Edge cases**: `Q = 0`, `Q = 1`, empty prefix, trailing singleton sub-batch, suffix exceeding `eff_cap`, and `pos0 + suf.len() > ctx` error handling.
+5. **Chat / decode interleaving**: after running `eval_logits_batch` (and/or `prime_prefix`), follow-up `eval_logits` and `generate_stream` / autoregressive `step` sharing or breaking the prefix match cold baseline cleanly.
 ```

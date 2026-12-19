@@ -24,6 +24,8 @@ pub mod nemochonk_weights;
 #[cfg(feature = "cuda")]
 pub mod nemotron_asr;
 #[cfg(feature = "cuda")]
+pub mod nemotron_transcribe;
+#[cfg(feature = "cuda")]
 pub mod params;
 #[cfg(feature = "cuda")]
 pub mod qsc_cuda;
@@ -45,6 +47,8 @@ pub mod runtime;
 pub mod tp;
 #[cfg(feature = "cuda")]
 pub mod weights;
+#[cfg(feature = "cuda")]
+pub mod whisper;
 
 #[cfg(feature = "cuda")]
 pub use cohere_asr::CohereAsrCuda;
@@ -57,6 +61,8 @@ pub use nemochonk_runner::NemoChonkCuda;
 #[cfg(feature = "cuda")]
 pub use nemotron_asr::NemotronAsrCuda;
 #[cfg(feature = "cuda")]
+pub use nemotron_transcribe::Nemotron35TranscribeCuda;
+#[cfg(feature = "cuda")]
 pub use qwen35::{Qwen35Cuda, Qwen35CudaConfig};
 #[cfg(feature = "cuda")]
 pub use qwen4::{PleModePref, Qwen4Cuda as Qwen4QscCuda, Qwen4CudaConfig};
@@ -64,3 +70,5 @@ pub use qwen4::{PleModePref, Qwen4Cuda as Qwen4QscCuda, Qwen4CudaConfig};
 pub use qwen4_runner::Qwen4Cuda;
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
+#[cfg(feature = "cuda")]
+pub use whisper::WhisperCuda;

@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "cuda"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "gguf"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "libc",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "kernels"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -496,16 +496,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "lunatic-asr"
+version = "0.5.9"
+dependencies = [
+ "anyhow",
+ "cuda",
+ "model",
+ "tempfile",
+ "vk",
+]
+
+[[package]]
 name = "lunatic-local"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "cuda",
  "gguf",
  "half",
  "kernels",
+ "lunatic-asr",
  "model",
  "quant",
+ "serde_json",
  "serve",
  "sidecar",
  "tempfile",
@@ -562,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -653,7 +666,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quant"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "gguf",
@@ -762,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "serve"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "bytes",
@@ -800,7 +813,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sidecar"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "gguf",
@@ -957,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "tokenizer"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "fancy-regex",
@@ -1011,7 +1024,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vk"
-version = "0.5.1"
+version = "0.5.9"
 dependencies = [
  "anyhow",
  "ash",

@@ -1,10 +1,9 @@
 //! Model graphs, hyperparameters, CPU reference oracles, and Vulkan decode
 //! engines for `lunatic-local` (`qwen35`, `inkling2_loop`, and `dflash`/DSpark).
+pub mod asr_cache;
 pub mod blocks;
 pub mod burst_draft;
 pub mod cohere_asr;
-#[cfg(feature = "vulkan")]
-mod asr_cache;
 #[cfg(feature = "vulkan")]
 pub mod cohere_asr_gpu;
 pub mod cohere_audio;
@@ -30,6 +29,12 @@ pub mod inkling_gpu;
 pub mod nemotron_asr;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_asr_gpu;
+pub mod nemotron_decision;
+#[cfg(feature = "vulkan")]
+pub mod nemotron_decision_gpu;
+pub mod nemotron_h;
+#[cfg(feature = "vulkan")]
+pub mod nemotron_h_gpu;
 pub mod nemotron_transcribe;
 pub mod qwen35;
 #[cfg(feature = "vulkan")]
@@ -50,6 +55,9 @@ mod qwen4_prefill;
 pub mod sample;
 #[cfg(feature = "vulkan")]
 pub mod vision;
+pub mod whisper;
+#[cfg(feature = "vulkan")]
+pub mod whisper_gpu;
 
 pub use blocks::{validate, BlockKind, Inventory};
 pub use config::Config;
